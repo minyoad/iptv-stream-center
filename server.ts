@@ -125,6 +125,7 @@ import {
 // Carousel Services
 import {
   seedKnownRules,
+  normalizePlatform,
   seedDisabledRules,
   getDiscoveryRules,
   getDisabledRules,
@@ -3326,9 +3327,23 @@ app.get("/api/channels", async (req, res) => {
 
   app.put("/api/carousel-channels/:id", (req, res) => {
     const { id } = req.params;
-    const { name, platform, originalId } = req.body;
+    const { name, platform, originalId, channelId } = req.body;
+    if (!name || !platform || !originalId) return res.status(400).json({ error: "请填写频道名称、平台和直播间 ID" });
     try {
-      db.prepare('UPDATE carousel_channels SET name = ?, channelId = ?, platform = ?, originalId = ? WHERE id = ?').run(name || '', req.body.channelId || '', platform, originalId, id);
+      if (!db.prepare("SELECT id FROM carousel_channels WHERE id = ?").get(id)) {
+        return res.status(404).json({ error: "未找到该轮播映射" });
+      }
+      db.transaction(() => {
+        let target = db.prepare("SELECT id FROM channels WHERE id = ?").get(channelId || "") as { id: string } | undefined;
+        if (channelId && !target) throw new Error("关联频道已不存在，请刷新后重试");
+        target ||= db.prepare("SELECT id FROM channels WHERE name = ?").get(name) as { id: string } | undefined;
+        if (!target) {
+          target = { id: crypto.randomUUID() };
+          db.prepare("INSERT INTO channels (id, name, logo, groupIds, alias, epgId) VALUES (?, ?, '', '[]', '[]', '')").run(target.id, name);
+        }
+        db.prepare("UPDATE carousel_channels SET name = ?, channelId = ?, platform = ?, originalId = ? WHERE id = ?")
+          .run(name, target.id, platform, originalId, id);
+      })();
       syncCarouselSources();
       res.json({ success: true });
     } catch (e: any) {
@@ -3477,8 +3492,8 @@ app.get("/api/channels", async (req, res) => {
       const stats = syncCarouselSources();
 
       const registriesCount = (db.prepare('SELECT COUNT(*) as count FROM carousel_channels').get() as any).count;
-      const proxiesCount = (db.prepare('SELECT COUNT(*) as count FROM carousel_proxies').get() as any).count;
-      const activeProxiesCount = (db.prepare("SELECT COUNT(*) as count FROM carousel_proxies WHERE status = 'active'").get() as any).count;
+      const proxiesCount = stats.totalProxiesCount;
+      const activeProxiesCount = stats.activeProxiesCount;
 
       let message = "";
       if (stats.createdCount > 0 || stats.removedCount > 0 || stats.updatedCount > 0) {
@@ -3497,7 +3512,7 @@ app.get("/api/channels", async (req, res) => {
       } else if (stats.totalCount > 0) {
         message = `所有 ${stats.channelsCount} 个轮播频道的直播源（共 ${stats.totalCount} 条线路）均已处于最新同步状态。`;
       } else if (activeProxiesCount === 0) {
-        message = `已同步 ${registriesCount} 个频道映射，但系统当前没有启用的轮播代理模板（可用代理: 0/${proxiesCount}）。请先前往【轮播代理】配置并启用可用代理，或点击【从现有源自动提取】！`;
+        message = `已同步 ${registriesCount} 个频道映射，但系统当前没有可用的轮播代理模板（可用代理: 0/${proxiesCount}）。请先前往【轮播代理】配置并启用可用代理，或点击【从现有源自动提取】！`;
       } else if (registriesCount === 0) {
         message = `当前映射列表为空，请先在【未识别项发现】中添加频道映射或手动添加映射！`;
       } else {
@@ -3528,11 +3543,11 @@ app.get("/api/channels", async (req, res) => {
     try {
       const proxies = db.prepare('SELECT * FROM carousel_proxies').all() as any[];
       const enabledRules = getDiscoveryRules(false);
-      const enabledPlatforms = new Set(enabledRules.map((r: any) => (r.platform || '').toLowerCase()));
+      const enabledPlatforms = new Set(enabledRules.map((r: any) => normalizePlatform(r.platform)));
       const hasDiscoveryRules = (db.prepare('SELECT COUNT(*) as count FROM carousel_discovery_rules').get() as any).count > 0;
 
       const annotated = proxies.map((p: any) => {
-        const plat = (p.platform || '').toLowerCase();
+        const plat = normalizePlatform(p.platform);
         let isBlocked = isUrlBlockedByDisabledRules(p.urlTemplate, p.platform);
         let blockedReason = isBlocked ? "命中禁用发现规则 (黑名单)" : "";
 
@@ -4692,7 +4707,7 @@ app.get("/api/channels", async (req, res) => {
       ];
       let count = 0;
       const maxLimit = limit ? Number(limit) : Infinity;
-      const maxPerChannel = queryMaxPerChannel ? Number(queryMaxPerChannel) : 15;
+      const maxPerChannel = queryMaxPerChannel === "0" ? Infinity : queryMaxPerChannel ? Number(queryMaxPerChannel) : 15;
       const versionString = m3uLogoVersion || "";
 
       const orderedGroups = [...groups, { id: "g_other", name: "其它频道" }];
@@ -4870,7 +4885,7 @@ app.get("/api/channels", async (req, res) => {
 
       let count = 0;
       const maxLimit = limit ? Number(limit) : Infinity;
-      const maxPerChannel = queryMaxPerChannel ? Number(queryMaxPerChannel) : 15;
+      const maxPerChannel = queryMaxPerChannel === "0" ? Infinity : queryMaxPerChannel ? Number(queryMaxPerChannel) : 15;
 
       const orderedGroups = [...groups, { id: "g_other", name: "其它频道" }];
       orderedGroups.forEach((group) => {

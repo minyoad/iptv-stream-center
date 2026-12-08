@@ -2,8 +2,9 @@ import React, { useState, useEffect } from "react";
 import { Plus, Trash2, Edit2, Search, Link as LinkIcon, Save, RefreshCw, Wand2, CheckSquare, Square, X, Download, Eye, EyeOff, Filter, RotateCcw, Power, ShieldAlert, AlertTriangle, CheckCircle, AlertCircle, Info } from "lucide-react";
 import { authFetch as fetch, safeJson } from "../utils/api";
 import { PRESET_CAROUSEL_PLATFORMS, getPlatformBadge, getPlatformInfo } from "../utils/carouselPlatforms";
+import { formatProxyUrl, normalizePlatform } from "../utils/carousel";
 
-export const CarouselChannelView = ({ fetchData, channelsData = [] }: { fetchData: () => void, channelsData?: any[] }) => {
+export const CarouselChannelView = ({ fetchData, channelsData = [], isActive = true, syncRevision = 0 }: { fetchData: () => void; channelsData?: any[]; isActive?: boolean; syncRevision?: number }) => {
   const [channels, setChannels] = useState<any[]>([]);
   const [unregistered, setUnregistered] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -18,7 +19,6 @@ export const CarouselChannelView = ({ fetchData, channelsData = [] }: { fetchDat
   const [ruleSearchQuery, setRuleSearchQuery] = useState("");
   const [rulePlatformFilter, setRulePlatformFilter] = useState("all");
   const [selectedRuleIds, setSelectedRuleIds] = useState<string[]>([]);
-  const [applying, setApplying] = useState(false);
   const [presetLoading, setPresetLoading] = useState(false);
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" | "info" } | null>(null);
   const [showResetConfirmModal, setShowResetConfirmModal] = useState(false);
@@ -145,93 +145,106 @@ export const CarouselChannelView = ({ fetchData, channelsData = [] }: { fetchDat
     }
   };
 
+  const [registryBusy, setRegistryBusy] = useState(false);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [selectedRegistryIds, setSelectedRegistryIds] = useState<string[]>([]);
   const [proxies, setProxies] = useState<any[]>([]);
   const [selectedUnregIds, setSelectedUnregIds] = useState<string[]>([]);
 
   useEffect(() => {
-    loadData();
-  }, []);
+    if (isActive) void loadData();
+  }, [isActive, syncRevision]);
 
   const loadData = async () => {
     try {
-        const [res1, res2, res3, res4] = await Promise.all([
-          fetch("/api/carousel-channels").catch(() => null),
-          fetch("/api/carousel-channels-unregistered").catch(() => null),
-          fetch("/api/carousel-discovery-rules").catch(() => null),
-          fetch("/api/carousel-proxies").catch(() => null)
-        ]);
-        const d1 = await safeJson(res1, []);
-        const d2 = await safeJson(res2, []);
-        const d3 = await safeJson(res3, []);
-        const d4 = await safeJson(res4, []);
-        setChannels(Array.isArray(d1) ? d1 : []);
-        setUnregistered(Array.isArray(d2) ? d2 : []);
-        setRules(Array.isArray(d3) ? d3 : []);
-        setProxies(Array.isArray(d4) ? d4 : []);
-    } catch (e) {
-      console.error(e);
+      const endpoints = [
+        ["/api/carousel-channels", (items: any[]) => {
+          setChannels(items);
+          const ids = new Set(items.map(item => item.id));
+          setSelectedRegistryIds(previous => previous.filter(id => ids.has(id)));
+        }],
+        ["/api/carousel-channels-unregistered", (items: any[]) => {
+          setUnregistered(items);
+          const keys = new Set(items.map(item => `${item.platform}_${item.originalId}`));
+          setSelectedUnregIds(previous => previous.filter(key => keys.has(key)));
+        }],
+        ["/api/carousel-discovery-rules", setRules],
+        ["/api/carousel-proxies", setProxies]
+      ] as const;
+      const results = await Promise.allSettled(endpoints.map(async ([path, update]) => {
+        const response = await fetch(path);
+        const data = await safeJson(response, null);
+        if (!response.ok || !Array.isArray(data)) throw new Error(path);
+        update(data);
+      }));
+      if (results.some(result => result.status === "rejected")) {
+        showToast("部分轮播数据加载失败，已保留上次结果。", "error");
+      }
     } finally {
       setLoading(false);
     }
   };
 
-  const effectiveFormPlatform = form.platform === "custom" ? (form.customPlatform.trim().toLowerCase() || "custom") : form.platform;
+  const effectiveFormPlatform = normalizePlatform(form.platform === "custom" ? form.customPlatform : form.platform);
+  const formName = form.name.trim();
+  const linkedChannel = channelsData.find(c => c.id === form.channelId) ||
+    channelsData.find(c => c.name.trim().toLowerCase() === formName.toLowerCase());
+  const roomId = form.originalId.trim();
+  const mappingPlatform = effectiveFormPlatform === "migu" && /^(?:cctv|cgtn)/i.test(roomId)
+    ? "cntv" : effectiveFormPlatform;
 
   const saveChannel = async () => {
-    if (!form.name || !effectiveFormPlatform || !form.originalId) return alert("请填写完整的频道名称、平台和直播间 ID");
-
-    let platformToSave = effectiveFormPlatform;
-    let originalIdToSave = form.originalId.trim();
-
-    // Validate Migu IDs vs CNTV IDs
-    if (platformToSave === "migu") {
-      if (/^cctv|^cgtn/i.test(originalIdToSave)) {
-        platformToSave = "cntv";
-        showToast("检测到央视 (cctv) 标识，已自动修正平台为 CNTV 央视", "info");
-      } else if (!/^\d+$/.test(originalIdToSave)) {
-        showToast("咪咕 (migu) 频道的直播间 ID 须为 8~10 位纯数字（如 631780532、708807420）。cctv1 等字符属于 CNTV (央视) 平台。", "error");
-        return;
-      }
+    if (registryBusy || !formName || !mappingPlatform || !roomId) return;
+    if (mappingPlatform === "migu" && !/^\d+$/.test(roomId)) {
+      return showToast("咪咕直播间 ID 应为纯数字，央视频道请选择 CNTV。", "error");
     }
 
-    const existing = channelsData?.find(c => c.name.trim().toLowerCase() === form.name.trim().toLowerCase() || (form.channelId && c.id === form.channelId));
-    const payload = {
-      name: (existing ? existing.name : form.name).trim(),
-      platform: platformToSave,
-      originalId: originalIdToSave,
-      channelId: existing ? existing.id : (form.channelId || "")
-    };
+    setRegistryBusy(true);
     try {
-      if (editingId) {
-        await fetch(`/api/carousel-channels/${editingId}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
-        });
-      } else {
-        await fetch("/api/carousel-channels", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
-        });
-      }
-      setEditingId(null);
-      setForm({ name: "", channelId: "", platform: "yy", customPlatform: "", originalId: "" });
+      const res = await fetch(editingId ? `/api/carousel-channels/${editingId}` : "/api/carousel-channels", {
+        method: editingId ? "PUT" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: linkedChannel?.name || formName,
+          platform: mappingPlatform,
+          originalId: roomId,
+          channelId: linkedChannel?.id || ""
+        })
+      });
+      const data = await safeJson(res);
+      if (!res.ok || data.success === false) throw new Error(data.error || "保存映射失败");
       setIsModalOpen(false);
-      loadData();
-    } catch (e) {
-      console.error(e);
+      setEditingId(null);
+      showToast(editingId ? "映射已更新" : "映射已添加", "success");
+      await Promise.all([loadData(), fetchData()]);
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "保存映射失败", "error");
+    } finally {
+      setRegistryBusy(false);
     }
   };
 
-  const deleteChannel = async (id: string) => {
+  const deleteMappings = async (ids: string[], name?: string) => {
+    if (registryBusy || ids.length === 0) return;
+    if (!confirm(name ? `删除「${name}」的轮播映射？` : `删除选中的 ${ids.length} 个轮播映射？`)) return;
+    setRegistryBusy(true);
     try {
-      await fetch(`/api/carousel-channels/${id}`, { method: "DELETE" });
-      loadData();
-    } catch (e) {
-      console.error(e);
+      const res = await fetch(ids.length === 1 ? `/api/carousel-channels/${ids[0]}` : "/api/carousel-channels/batch-delete", {
+        method: ids.length === 1 ? "DELETE" : "POST",
+        ...(ids.length > 1 && {
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids })
+        })
+      });
+      const data = await safeJson(res);
+      if (!res.ok || !data.success) throw new Error(data.error || "删除映射失败");
+      setSelectedRegistryIds(previous => previous.filter(id => !ids.includes(id)));
+      showToast(`已删除 ${ids.length} 个轮播映射`, "success");
+      await Promise.all([loadData(), fetchData()]);
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "删除映射失败", "error");
+    } finally {
+      setRegistryBusy(false);
     }
   };
 
@@ -342,24 +355,8 @@ export const CarouselChannelView = ({ fetchData, channelsData = [] }: { fetchDat
     }
   };
 
-  const handleBatchDeleteRegistry = async () => {
-    if (selectedRegistryIds.length === 0) return;
-    if (!confirm(`确定要批量删除选中的 ${selectedRegistryIds.length} 个轮播映射吗？`)) return;
-    try {
-      await fetch('/api/carousel-channels/batch-delete', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids: selectedRegistryIds })
-      });
-      setSelectedRegistryIds([]);
-      loadData();
-    } catch(e) {
-      console.error(e);
-    }
-  };
-
   const handleBatchCreateUnregistered = async () => {
-    if (selectedUnregIds.length === 0) return;
+    if (registryBusy || selectedUnregIds.length === 0) return;
     const itemsToCreate = unregistered.filter(u => selectedUnregIds.includes(`${u.platform}_${u.originalId}`));
     if (itemsToCreate.length === 0) return;
     
@@ -369,17 +366,23 @@ export const CarouselChannelView = ({ fetchData, channelsData = [] }: { fetchDat
       originalId: u.originalId
     }));
 
+    setRegistryBusy(true);
     try {
-      await fetch('/api/carousel-channels/batch', {
+      const res = await fetch('/api/carousel-channels/batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ items: payload })
       });
+      const data = await safeJson(res);
+      if (!res.ok || !data.success) throw new Error(data.error || "批量注册失败");
       setSelectedUnregIds([]);
       setActiveTab("registry");
-      loadData();
-    } catch(e) {
-      console.error(e);
+      showToast("已检查并注册选中的直播间", "success");
+      await Promise.all([loadData(), fetchData()]);
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "批量注册失败", "error");
+    } finally {
+      setRegistryBusy(false);
     }
   };
 
@@ -389,60 +392,35 @@ export const CarouselChannelView = ({ fetchData, channelsData = [] }: { fetchDat
     try {
       const res = await fetch('/api/carousel-proxies');
       const proxies = await safeJson(res, []);
-      const activeProxies = (Array.isArray(proxies) ? proxies : []).filter((p: any) => p.status === 'active');
+      if (!res.ok || !Array.isArray(proxies)) throw new Error("无法读取代理模板");
+      const activeProxies = proxies.filter(p => p.status === "active" && !p.isBlocked);
 
       let m3uContent = "#EXTM3U\n";
+      let exported = 0;
       for (const channel of targetChannels) {
-        const matchingProxies = activeProxies.filter((p: any) => p.platform === channel.platform);
-        if (matchingProxies.length > 0) {
-          for (const proxy of matchingProxies) {
-            const streamUrl = proxy.urlTemplate.replace('{}', channel.originalId);
-            m3uContent += `#EXTINF:-1 group-title="轮播频道",${channel.name}\n${streamUrl}\n`;
-          }
-        } else {
-          m3uContent += `#EXTINF:-1 group-title="轮播频道",${channel.name}\n# 品牌: ${channel.platform}, ID: ${channel.originalId}\n`;
+        const matchingProxies = activeProxies.filter(proxy => normalizePlatform(proxy.platform) === normalizePlatform(channel.platform));
+        const urls = new Set(matchingProxies.map(proxy => formatProxyUrl(proxy.urlTemplate, channel.originalId)).filter(Boolean));
+        if (!urls.size) continue;
+        exported++;
+        for (const url of urls) {
+          m3uContent += `#EXTINF:-1 group-title="轮播频道",${channel.name}\n${url}\n`;
         }
       }
 
+      if (!exported) return showToast("所选映射暂无可用代理，未生成播放列表。", "info");
       const blob = new Blob([m3uContent], { type: "text/plain;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `selected_carousel_channels_${targetChannels.length}个.m3u`;
+      a.download = `selected_carousel_channels_${exported}个.m3u`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
-      showToast(`已成功导出 ${targetChannels.length} 个选中轮播映射！`, "success");
+      showToast(`已导出 ${exported} 个映射，跳过 ${targetChannels.length - exported} 个无可用代理的映射。`, "success");
     } catch(e) {
       console.error(e);
       showToast("导出失败", "error");
-    }
-  };
-
-  const handleApply = async () => {
-    setApplying(true);
-    try {
-      const res = await fetch("/api/carousel-channels-apply", { method: "POST", headers: { "Content-Type": "application/json" }});
-      const data = await safeJson(res);
-      if (data.success) {
-        if (data.createdSourcesCount > 0 || data.updatedCount > 0) {
-          showToast(data.message || `已成功同步生成 ${data.createdSourcesCount} 个新直播源，归类 ${data.updatedCount} 条线路（累计 ${data.totalSourcesCount} 个有效轮播源，覆盖 ${data.channelsCount} 个频道）！`, "success");
-        } else if (data.totalSourcesCount > 0) {
-          showToast(data.message || `所有 ${data.channelsCount} 个轮播频道的直播源（共 ${data.totalSourcesCount} 条线路）均已处于最新同步状态。`, "success");
-        } else {
-          showToast(data.message || `已同步 ${data.registriesCount || channels.length} 个频道映射，但未匹配到启用的轮播代理模板。请前往【轮播代理】配置并启用代理！`, "info");
-        }
-        loadData();
-        fetchData?.();
-      } else {
-        showToast(data.error || "应用失败", "error");
-      }
-    } catch(e) {
-      console.error(e);
-      showToast("请求失败", "error");
-    } finally {
-      setApplying(false);
     }
   };
 
@@ -450,13 +428,28 @@ export const CarouselChannelView = ({ fetchData, channelsData = [] }: { fetchDat
     setSelectedRegistryIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
   };
 
+  const registryQuery = searchQuery.trim().toLowerCase();
+  const visibleRegistry = channels
+    .filter(row => [row.name, row.originalId, row.platform].some(value => String(value || "").toLowerCase().includes(registryQuery)))
+    .sort((a, b) => String(a[sortKey] || "").localeCompare(String(b[sortKey] || "")));
+  const visibleRegistryIds = new Set(visibleRegistry.map(row => row.id));
+  const registrySelection = new Set(selectedRegistryIds);
+  const hiddenRegistrySelection = selectedRegistryIds.filter(id => !visibleRegistryIds.has(id)).length;
+  const allVisibleRegistrySelected = visibleRegistry.length > 0 && visibleRegistry.every(row => registrySelection.has(row.id));
   const toggleSelectAllRegistry = () => {
-    if (selectedRegistryIds.length === channels.length) {
-      setSelectedRegistryIds([]);
-    } else {
-      setSelectedRegistryIds(channels.map(c => c.id));
-    }
+    setSelectedRegistryIds(previous => allVisibleRegistrySelected
+      ? previous.filter(id => !visibleRegistryIds.has(id))
+      : Array.from(new Set([...previous, ...visibleRegistryIds])));
   };
+
+  const proxyCounts = new Map<string, { active: number; total: number }>();
+  for (const proxy of proxies) {
+    const platform = normalizePlatform(proxy.platform);
+    const counts = proxyCounts.get(platform) || { active: 0, total: 0 };
+    counts.total++;
+    if (proxy.status === "active" && !proxy.isBlocked) counts.active++;
+    proxyCounts.set(platform, counts);
+  }
 
   // Filter and search unregistered items
   const visibleUnregistered = unregistered.filter(u => {
@@ -489,6 +482,9 @@ export const CarouselChannelView = ({ fetchData, channelsData = [] }: { fetchDat
 
   const unregPlatforms: string[] = Array.from(new Set(unregistered.map((u: any) => String(u.platform || "")))).filter(Boolean) as string[];
 
+  const visibleUnregKeys = new Set(visibleUnregistered.map(item => `${item.platform}_${item.originalId}`));
+  const hiddenUnregSelection = selectedUnregIds.filter(key => !visibleUnregKeys.has(key)).length;
+
   const toggleSelectUnreg = (key: string) => {
     setSelectedUnregIds(prev => prev.includes(key) ? prev.filter(x => x !== key) : [...prev, key]);
   };
@@ -500,44 +496,6 @@ export const CarouselChannelView = ({ fetchData, channelsData = [] }: { fetchDat
       setSelectedUnregIds(prev => prev.filter(k => !allVisibleKeys.includes(k)));
     } else {
       setSelectedUnregIds(prev => Array.from(new Set([...prev, ...allVisibleKeys])));
-    }
-  };
-
-  const handleDownloadActiveM3u = async () => {
-    try {
-      const res = await fetch('/api/carousel-proxies');
-      const proxies = await safeJson(res, []);
-      const activeProxies = (Array.isArray(proxies) ? proxies : []).filter((p: any) => p.status === 'active');
-      
-      if (activeProxies.length === 0) {
-        return alert("当前没有可用的轮播代理模板，请先到「代理管理」中配置或测活！");
-      }
-
-      if (channels.length === 0) {
-        return alert("当前没有已配置的轮播频道映射！");
-      }
-
-      let m3uContent = "#EXTM3U\n";
-      for (const channel of channels) {
-        const matchingProxies = activeProxies.filter((p: any) => p.platform === channel.platform);
-        for (const proxy of matchingProxies) {
-          const streamUrl = proxy.urlTemplate.replace('{}', channel.originalId);
-          m3uContent += `#EXTINF:-1 group-title="轮播频道",${channel.name}\n${streamUrl}\n`;
-        }
-      }
-
-      const blob = new Blob([m3uContent], { type: "text/plain;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `active_carousel_channels_${new Date().getTime()}.m3u`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-    } catch(e) {
-      console.error(e);
-      alert("导出失败，请检查网络");
     }
   };
 
@@ -935,7 +893,8 @@ export const CarouselChannelView = ({ fetchData, channelsData = [] }: { fetchDat
                     type="text" 
                     value={searchQuery}
                     onChange={e => setSearchQuery(e.target.value)}
-                    placeholder="搜索频道名称、平台、或直播间 ID..."
+                    aria-label="搜索映射"
+                    placeholder="搜索频道、平台或直播间 ID"
                     className="w-full pl-9 pr-4 py-2 bg-white border border-slate-200 rounded-lg text-sm focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500"
                   />
                 </div>
@@ -954,9 +913,12 @@ export const CarouselChannelView = ({ fetchData, channelsData = [] }: { fetchDat
              
              {selectedRegistryIds.length > 0 && (
                 <div className="bg-indigo-50 border-b border-indigo-100 p-3 px-4 flex flex-wrap justify-between items-center gap-2">
-                  <span className="text-sm font-bold text-indigo-700">已选择 {selectedRegistryIds.length} 个映射</span>
+                  <span role="status" className="text-sm font-bold text-indigo-700">
+                    已选 {selectedRegistryIds.length} 个映射{hiddenRegistrySelection > 0 && `，${hiddenRegistrySelection} 个不在当前筛选中`}
+                  </span>
                   <div className="flex items-center gap-2">
-                    <button 
+                    <button type="button" onClick={() => setSelectedRegistryIds([])} className="px-2 py-1.5 text-xs font-semibold text-indigo-700">清空选择</button>
+                    <button
                       onClick={handleExportSelectedRegistry}
                       className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-xs font-bold transition flex items-center shadow-xs cursor-pointer whitespace-nowrap"
                     >
@@ -964,7 +926,8 @@ export const CarouselChannelView = ({ fetchData, channelsData = [] }: { fetchDat
                       导出选中轮播 (.m3u)
                     </button>
                     <button 
-                      onClick={handleBatchDeleteRegistry}
+                      onClick={() => deleteMappings(selectedRegistryIds)}
+                      disabled={registryBusy}
                       className="px-3 py-1.5 bg-rose-100 text-rose-600 hover:bg-rose-200 rounded text-xs font-bold transition flex items-center cursor-pointer whitespace-nowrap"
                     >
                       <Trash2 className="w-3.5 h-3.5 mr-1.5" />
@@ -978,9 +941,8 @@ export const CarouselChannelView = ({ fetchData, channelsData = [] }: { fetchDat
              <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
                <div className="flex items-center gap-1.5 flex-wrap">
                  <span className="font-bold text-slate-600">各平台可用代理数:</span>
-                 {Array.from(new Set(channels.map(c => (c.platform || '').toLowerCase()))).filter(Boolean).map(plat => {
-                   const activeCount = proxies.filter(p => (p.platform || '').toLowerCase() === plat && p.status === 'active').length;
-                   const totalCount = proxies.filter(p => (p.platform || '').toLowerCase() === plat).length;
+                 {Array.from(new Set<string>(channels.map(c => normalizePlatform(c.platform)))).filter(Boolean).map(plat => {
+                   const { active: activeCount, total: totalCount } = proxyCounts.get(normalizePlatform(plat)) || { active: 0, total: 0 };
                    return (
                      <span key={plat} className={`inline-flex items-center px-2 py-0.5 rounded-md font-medium border ${
                        activeCount > 0 ? 'bg-indigo-50/80 text-indigo-700 border-indigo-200' : 'bg-rose-50 text-rose-700 border-rose-200'
@@ -992,53 +954,57 @@ export const CarouselChannelView = ({ fetchData, channelsData = [] }: { fetchDat
                  })}
                </div>
                <span className="text-[11px] text-slate-400">
-                 各频道生成的直播源数 = 该平台当前启用的代理模板数
+                 可用代理为已启用且未被规则屏蔽的模板
                </span>
              </div>
              
+             <div className="flex items-center gap-2 border-b border-slate-100 px-4 py-2 text-xs text-slate-600 md:hidden">
+               <input id="carousel-select-visible" type="checkbox" checked={allVisibleRegistrySelected} disabled={!visibleRegistry.length || registryBusy} onChange={toggleSelectAllRegistry} />
+               <label htmlFor="carousel-select-visible">全选当前结果（{visibleRegistry.length}）</label>
+             </div>
              <div className="overflow-x-auto">
-               <table className="w-full text-left text-sm min-w-[540px]">
-                  <thead className="bg-slate-50 border-b border-slate-100 text-slate-500 font-bold text-xs uppercase">
+               <table className="block w-full text-left text-sm md:table md:min-w-[540px]">
+                  <thead className="hidden border-b border-slate-100 bg-slate-50 text-xs font-bold text-slate-500 md:table-header-group">
                      <tr>
                         <th className="px-4 py-3 w-10 whitespace-nowrap">
                           <input 
                              type="checkbox" 
-                             checked={selectedRegistryIds.length === channels.length && channels.length > 0}
+                             aria-label="全选当前筛选结果"
+                             title="全选当前筛选结果"
+                             checked={allVisibleRegistrySelected}
+                             disabled={!visibleRegistry.length || registryBusy}
                              onChange={toggleSelectAllRegistry}
                              className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
                           />
                         </th>
                         <th className="px-4 py-3">统一频道名</th>
-                        <th className="px-4 py-3 whitespace-nowrap">平台</th>
-                        <th className="px-4 py-3 whitespace-nowrap">直播间 ID</th>
-                        <th className="px-4 py-3 whitespace-nowrap">已生成源</th>
-                        <th className="px-4 py-3 text-right whitespace-nowrap">操作</th>
+                        <th className="whitespace-nowrap md:px-4 md:py-3">平台</th>
+                        <th className="col-start-2 whitespace-nowrap md:px-4 md:py-3">直播间 ID</th>
+                        <th className="col-span-2 col-start-2 row-start-3 whitespace-nowrap md:px-4 md:py-3">频道线路</th>
+                        <th className="col-span-2 col-start-2 row-start-4 whitespace-nowrap text-right md:px-4 md:py-3">操作</th>
                      </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100">
-                     {(Array.isArray(channels) ? channels : [])
-                         .filter(p => (p.name || "").toLowerCase().includes(searchQuery.toLowerCase()) || (p.originalId || "").includes(searchQuery) || (p.platform || "").toLowerCase().includes(searchQuery.toLowerCase()))
-                         .sort((a, b) => sortKey === "name" ? (a.name || "").localeCompare(b.name || "") : (a.platform || "").localeCompare(b.platform || ""))
-                         .map(p => {
-                        const plat = (p.platform || '').toLowerCase();
-                        const activeProxiesForPlat = proxies.filter(px => (px.platform || '').toLowerCase() === plat && px.status === 'active').length;
+                  <tbody className="block divide-y divide-slate-100 md:table-row-group">
+                     {visibleRegistry.map(p => {
+                        const activeProxiesForPlat = proxyCounts.get(normalizePlatform(p.platform))?.active || 0;
                         return (
-                        <tr key={p.id} className={`hover:bg-slate-50 transition-colors ${selectedRegistryIds.includes(p.id) ? 'bg-indigo-50/50' : ''}`}>
+                        <tr key={p.id} className={`grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-2 p-3 md:table-row md:p-0 hover:bg-slate-50 transition-colors ${selectedRegistryIds.includes(p.id) ? 'bg-indigo-50/50' : ''}`}>
                            <td className="px-4 py-3 whitespace-nowrap">
                              <input 
                                 type="checkbox" 
-                                checked={selectedRegistryIds.includes(p.id)}
+                                aria-label={`选择 ${p.name}`}
+                                checked={registrySelection.has(p.id)}
                                 onChange={() => toggleSelectRegistry(p.id)}
                                 className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
                              />
                            </td>
-                           <td className="px-4 py-3 font-bold text-slate-800 break-words">
+                           <td className="col-span-2 break-words font-bold text-slate-800 md:px-4 md:py-3">
                               {p.name}
                            </td>
                            <td className="px-4 py-3 whitespace-nowrap">
                               {getPlatformBadge(p.platform)}
                            </td>
-                           <td className="px-4 py-3 text-xs font-mono text-slate-600 font-bold whitespace-nowrap">
+                           <td className="break-all font-mono text-xs font-semibold text-slate-600 md:px-4 md:py-3">
                               {p.originalId}
                            </td>
                            <td className="px-4 py-3 whitespace-nowrap">
@@ -1049,7 +1015,7 @@ export const CarouselChannelView = ({ fetchData, channelsData = [] }: { fetchDat
                                </span>
                              ) : activeProxiesForPlat > 0 ? (
                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-amber-50 text-amber-700 border border-amber-200">
-                                 待生成 ({activeProxiesForPlat} 代理就绪)
+                                 待同步 · {activeProxiesForPlat} 个代理可用
                                </span>
                              ) : (
                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-500 border border-slate-200">
@@ -1058,7 +1024,7 @@ export const CarouselChannelView = ({ fetchData, channelsData = [] }: { fetchDat
                              )}
                            </td>
                            <td className="px-4 py-3 text-right whitespace-nowrap">
-                              <button onClick={() => {
+                              <button aria-label={`编辑 ${p.name} 的映射`} onClick={() => {
                                  setEditingId(p.id);
                                  const isPreset = PRESET_CAROUSEL_PLATFORMS.some(pre => pre.value === p.platform);
                                  setForm({
@@ -1072,15 +1038,18 @@ export const CarouselChannelView = ({ fetchData, channelsData = [] }: { fetchDat
                               }} className="p-1.5 text-slate-400 hover:text-indigo-600 transition">
                                  <Edit2 className="w-4 h-4" />
                               </button>
-                              <button onClick={() => deleteChannel(p.id)} className="p-1.5 text-slate-400 hover:text-rose-600 transition ml-2">
+                              <button onClick={() => deleteMappings([p.id], p.name)} disabled={registryBusy} aria-label={`删除 ${p.name} 的映射`} className="p-1.5 text-slate-400 hover:text-rose-600 transition ml-2">
                                  <Trash2 className="w-4 h-4" />
                               </button>
                            </td>
                         </tr>
                         );
                      })}
-                     {channels.length === 0 && (
-                       <tr><td colSpan={6} className="text-center py-8 text-slate-400">暂无映射数据</td></tr>
+                     {visibleRegistry.length === 0 && (
+                       <tr className="block md:table-row"><td colSpan={6} className="block py-8 text-center text-slate-500 md:table-cell">
+                         {searchQuery ? "没有匹配的映射。" : "暂无映射。添加频道名称、平台和直播间 ID 后即可开始。"}
+                         {searchQuery && <button type="button" onClick={() => setSearchQuery("")} className="ml-2 font-medium text-indigo-700">清除搜索</button>}
+                       </td></tr>
                      )}
                   </tbody>
                </table>
@@ -1184,11 +1153,13 @@ export const CarouselChannelView = ({ fetchData, channelsData = [] }: { fetchDat
 
              {selectedUnregIds.length > 0 && (
                <div className="bg-indigo-50 border-b border-indigo-100 p-3 px-4 flex flex-wrap justify-between items-center gap-2">
-                 <span className="text-xs font-bold text-indigo-700">已选择 {selectedUnregIds.length} 个未识别项</span>
-                 <div className="flex items-center gap-2">
+                 <span className="text-xs font-bold text-indigo-700">已选 {selectedUnregIds.length} 个直播间{hiddenUnregSelection > 0 && `，${hiddenUnregSelection} 个不在当前筛选中`}</span>
+                 <div className="flex flex-wrap items-center gap-2">
+                   <button type="button" onClick={() => setSelectedUnregIds([])} className="px-2 py-1.5 text-xs font-semibold text-indigo-700">清空选择</button>
                    {!showIgnored && (
                      <button 
                        onClick={handleBatchCreateUnregistered}
+                       disabled={registryBusy}
                        className="px-3 py-1.5 bg-indigo-600 text-white hover:bg-indigo-700 rounded text-xs font-bold transition flex items-center shadow-sm whitespace-nowrap"
                      >
                        <CheckSquare className="w-3.5 h-3.5 mr-1.5" />
@@ -1315,27 +1286,33 @@ export const CarouselChannelView = ({ fetchData, channelsData = [] }: { fetchDat
 
       {isModalOpen && (
         <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-xl shadow-xl w-full max-w-md overflow-hidden animate-fade-in">
+          <div role="dialog" aria-modal="true" aria-labelledby="carousel-mapping-title" className="max-h-[90dvh] w-full max-w-md overflow-y-auto rounded-xl bg-white shadow-xl">
             <div className="p-4 border-b border-slate-100 flex justify-between items-center bg-slate-50">
-               <h3 className="font-bold text-slate-800">{editingId ? "编辑映射" : "添加映射"}</h3>
+               <h3 id="carousel-mapping-title" className="font-bold text-slate-800">{editingId ? "编辑映射" : "添加映射"}</h3>
                <button 
                  onClick={() => {
                    setIsModalOpen(false);
                    setEditingId(null);
                    setForm({ name: "", channelId: "", platform: "yy", customPlatform: "", originalId: "" });
                  }} 
+                 type="button"
+                 disabled={registryBusy}
+                 aria-label="关闭映射表单"
                  className="text-slate-400 hover:text-slate-600 transition"
                >
                  <X className="w-5 h-5" />
                </button>
             </div>
-            <div className="p-5 space-y-4">
+            <form onSubmit={event => { event.preventDefault(); void saveChannel(); }}>
+            <fieldset disabled={registryBusy} className="p-5 space-y-4">
               <div>
-                <label className="block text-xs font-bold text-slate-500 mb-1.5">统一频道名称</label>
-                <input 
-                  type="text" 
+                <label htmlFor="carousel-mapping-name" className="block text-xs font-bold text-slate-500 mb-1.5">统一频道名称</label>
+                <input
+                  id="carousel-mapping-name"
+                  type="text"
+                  autoFocus
                   value={form.name}
-                  onChange={e => setForm({...form, name: e.target.value})}
+                  onChange={e => setForm({...form, name: e.target.value, channelId: ""})}
                   placeholder="输入新名称，或选择已有频道"
                   list="channel-suggestions"
                   className="w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2.5 text-sm focus:bg-white focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500"
@@ -1345,6 +1322,9 @@ export const CarouselChannelView = ({ fetchData, channelsData = [] }: { fetchDat
                     <option key={c.id} value={c.name} />
                   ))}
                 </datalist>
+                {formName && <p className="mt-1 text-xs text-slate-600">
+                  {linkedChannel ? `关联已有频道「${linkedChannel.name}」` : "保存时将创建频道并关联此映射。"}
+                </p>}
               </div>
               <div>
                 <label className="block text-xs font-bold text-slate-500 mb-1.5">所属平台</label>
@@ -1386,7 +1366,11 @@ export const CarouselChannelView = ({ fetchData, channelsData = [] }: { fetchDat
                   className="w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2.5 text-sm font-mono focus:bg-white focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500"
                 />
               </div>
-            </div>
+              {mappingPlatform && <p className="text-xs text-slate-600">
+                {mappingPlatform !== effectiveFormPlatform && "识别到央视 ID，将使用 CNTV。"}
+                该平台有 {proxyCounts.get(mappingPlatform)?.active || 0} 个可用代理。
+              </p>}
+            </fieldset>
             <div className="p-4 border-t border-slate-100 bg-slate-50 flex justify-end gap-2">
                <button 
                  onClick={() => {
@@ -1394,18 +1378,22 @@ export const CarouselChannelView = ({ fetchData, channelsData = [] }: { fetchDat
                    setEditingId(null);
                    setForm({ name: "", channelId: "", platform: "yy", customPlatform: "", originalId: "" });
                  }} 
+                 type="button"
+                 disabled={registryBusy}
                  className="px-4 py-2 bg-slate-200 text-slate-700 rounded-lg font-bold text-sm hover:bg-slate-300 transition"
                >
                  取消
                </button>
                <button 
-                 onClick={saveChannel}
-                 className="px-4 py-2 bg-indigo-600 text-white rounded-lg font-bold text-sm hover:bg-indigo-700 flex items-center transition"
+                 type="submit"
+                 disabled={registryBusy || !formName || !mappingPlatform || !roomId}
+                 className="disabled:opacity-50 px-4 py-2 bg-indigo-600 text-white rounded-lg font-bold text-sm hover:bg-indigo-700 flex items-center transition"
                >
                  <Save className="w-4 h-4 mr-1.5" />
-                 保存
+                 {registryBusy ? "保存中…" : "保存映射"}
                </button>
             </div>
+            </form>
           </div>
         </div>
       )}

@@ -6,7 +6,6 @@ import {
   Copy, 
   Check, 
   ExternalLink, 
-  Sparkles, 
   Layers, 
   Radio, 
   ShieldCheck, 
@@ -35,7 +34,6 @@ function getInitialCachedStats(): {
   channelsCount: number;
   proxiesCount: number;
   activeProxiesCount: number;
-  sourcesCount: number;
 } {
   try {
     const raw = localStorage.getItem(STATS_STORAGE_KEY);
@@ -49,8 +47,7 @@ function getInitialCachedStats(): {
   return {
     channelsCount: 0,
     proxiesCount: 0,
-    activeProxiesCount: 0,
-    sourcesCount: 0
+    activeProxiesCount: 0
   };
 }
 
@@ -67,7 +64,6 @@ export const CarouselHubView: React.FC<CarouselHubViewProps> = ({
     channelsCount: number;
     proxiesCount: number;
     activeProxiesCount: number;
-    sourcesCount: number;
   }>(() => {
     let base = { ...memoryCachedStats };
     if (initialStats) {
@@ -75,39 +71,15 @@ export const CarouselHubView: React.FC<CarouselHubViewProps> = ({
       if (typeof initialStats.proxiesCount === "number") base.proxiesCount = initialStats.proxiesCount;
       if (typeof initialStats.activeProxiesCount === "number") base.activeProxiesCount = initialStats.activeProxiesCount;
     }
-    let totalCarouselSources = 0;
-    if (Array.isArray(channelsData)) {
-      channelsData.forEach((ch: any) => {
-        if (ch.groupIds && (ch.groupIds.includes("g_carousel") || ch.groupIds.includes("轮播频道"))) {
-          totalCarouselSources += (ch.sources ? ch.sources.length : 0);
-        }
-      });
-      base.sourcesCount = totalCarouselSources;
-    }
     return base;
   });
-
-  useEffect(() => {
-    if (initialStats && (typeof initialStats.proxiesCount === "number" || typeof initialStats.channelsCount === "number")) {
-      setStats(prev => {
-        const next = {
-          ...prev,
-          channelsCount: initialStats.channelsCount ?? prev.channelsCount,
-          proxiesCount: initialStats.proxiesCount ?? prev.proxiesCount,
-          activeProxiesCount: initialStats.activeProxiesCount ?? prev.activeProxiesCount,
-        };
-        memoryCachedStats = next;
-        try { localStorage.setItem(STATS_STORAGE_KEY, JSON.stringify(next)); } catch {}
-        return next;
-      });
-    }
-  }, [initialStats]);
 
   // Export settings
   const [exportFormat, setExportFormat] = useState<"m3u" | "txt">("m3u");
   const [exportStatus, setExportStatus] = useState<string>("active");
   const [maxPerChannel, setMaxPerChannel] = useState<number>(5);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [syncRevision, setSyncRevision] = useState(0);
   const [isApplying, setIsApplying] = useState<boolean>(false);
 
   const loadStats = async () => {
@@ -116,31 +88,20 @@ export const CarouselHubView: React.FC<CarouselHubViewProps> = ({
         fetch("/api/carousel-channels").catch(() => null),
         fetch("/api/carousel-proxies").catch(() => null)
       ]);
-      const chData = await safeJson(chRes, []);
-      const prData = await safeJson(prRes, []);
-
-      const channelsCount = Array.isArray(chData) ? chData.length : 0;
-      const proxiesList = Array.isArray(prData) ? prData : [];
-      const proxiesCount = proxiesList.length;
-      const activeProxiesCount = proxiesList.filter((p: any) => p.status === "active").length;
-
-      // Count total sources under carousel channels
-      let totalCarouselSources = 0;
-      channelsData.forEach((ch: any) => {
-        if (ch.groupIds && (ch.groupIds.includes("g_carousel") || ch.groupIds.includes("轮播频道"))) {
-          totalCarouselSources += (ch.sources ? ch.sources.length : 0);
-        }
+      const chData = chRes?.ok ? await safeJson(chRes, null) : null;
+      const prData = prRes?.ok ? await safeJson(prRes, null) : null;
+      setStats(previous => {
+        const next = {
+          channelsCount: Array.isArray(chData) ? chData.length : previous.channelsCount,
+          proxiesCount: Array.isArray(prData) ? prData.length : previous.proxiesCount,
+          activeProxiesCount: Array.isArray(prData)
+            ? prData.filter(proxy => proxy.status === "active" && !proxy.isBlocked).length
+            : previous.activeProxiesCount
+        };
+        memoryCachedStats = next;
+        try { localStorage.setItem(STATS_STORAGE_KEY, JSON.stringify(next)); } catch {}
+        return next;
       });
-
-      const newStats = {
-        channelsCount,
-        proxiesCount,
-        activeProxiesCount,
-        sourcesCount: totalCarouselSources
-      };
-      memoryCachedStats = newStats;
-      try { localStorage.setItem(STATS_STORAGE_KEY, JSON.stringify(newStats)); } catch {}
-      setStats(newStats);
     } catch (err) {
       console.warn("Failed to load carousel stats:", err);
     }
@@ -148,7 +109,7 @@ export const CarouselHubView: React.FC<CarouselHubViewProps> = ({
 
   useEffect(() => {
     loadStats();
-  }, [channelsData]);
+  }, [activeTab]);
 
   const handleApplyAll = async () => {
     setIsApplying(true);
@@ -158,7 +119,8 @@ export const CarouselHubView: React.FC<CarouselHubViewProps> = ({
         headers: { "Content-Type": "application/json" }
       });
       const data = await safeJson(res);
-      if (res.ok) {
+      if (res.ok && data.success) {
+        setSyncRevision(revision => revision + 1);
         if (onFeedback) {
           onFeedback("success", data.message || "轮播源同步生成完成");
         }
@@ -183,64 +145,53 @@ export const CarouselHubView: React.FC<CarouselHubViewProps> = ({
     const params = new URLSearchParams();
     params.set("category", "轮播频道");
     if (exportStatus) params.set("status", exportStatus);
-    if (maxPerChannel > 0) params.set("maxPerChannel", String(maxPerChannel));
+    params.set("maxPerChannel", String(maxPerChannel));
     
     return `${origin}/api/export/${format}?${params.toString()}`;
   };
 
-  const copyToClipboard = (text: string, key: string) => {
-    navigator.clipboard.writeText(text).then(() => {
+  const copyToClipboard = async (text: string, key: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
       setCopiedKey(key);
       if (onFeedback) onFeedback("success", "已成功复制到剪贴板");
       setTimeout(() => setCopiedKey(null), 2500);
-    });
+    } catch {
+      onFeedback?.("info", "无法访问剪贴板，可从订阅地址中手动复制。");
+    }
   };
 
   return (
     <div className="space-y-6 animate-fade-in" id="carousel_hub_view">
-      {/* Top Banner & Quick Overview */}
-      <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 rounded-3xl p-5 sm:p-7 text-white shadow-xl shadow-indigo-950/20 border border-indigo-900/40 flex flex-col md:flex-row items-start md:items-center justify-between gap-5">
-        <div className="space-y-1.5 max-w-xl">
-          <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-indigo-500/20 border border-indigo-400/30 text-indigo-300 text-[11px] font-bold">
-            <Film className="w-3.5 h-3.5" />
-            <span>轮播与代理流工作台</span>
-          </div>
-          <h2 className="text-lg sm:text-xl font-black tracking-tight text-white flex items-center gap-2">
-            轮播频道映射与代理管理
-          </h2>
-          <p className="text-xs text-slate-300 font-medium leading-relaxed">
-            统一维护各平台（虎牙/斗鱼/Bilibili/YY等）的轮播频道映射、轮播代理加速节点，并可一键生成专属轮播播放列表供 TVBox、Kodi 等播放器订阅。
+      <header className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3 rounded-2xl border border-slate-200 bg-white px-4 py-4 sm:px-6">
+        <div className="space-y-2">
+          <h2 className="text-lg font-semibold text-slate-900">轮播频道映射与代理</h2>
+          <p className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600">
+            <span><strong className="text-slate-900">{stats.channelsCount}</strong> 个映射</span>
+            <span><strong className="text-slate-900">{stats.activeProxiesCount} / {stats.proxiesCount}</strong> 个可用代理</span>
           </p>
         </div>
-
-        {/* Action Button & Stats Pills */}
-        <div className="flex flex-wrap items-center gap-3 w-full md:w-auto justify-start md:justify-end">
-          <div className="flex items-center gap-2 bg-white/10 backdrop-blur-md px-3.5 py-2 rounded-2xl border border-white/10 text-xs font-semibold">
-            <span className="text-slate-300">映射频道:</span>
-            <span className="font-bold text-white font-mono">{stats.channelsCount}</span>
-            <span className="text-slate-500">|</span>
-            <span className="text-slate-300">可用代理:</span>
-            <span className="font-bold text-emerald-400 font-mono">{stats.activeProxiesCount}/{stats.proxiesCount}</span>
-          </div>
-
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={handleApplyAll}
             disabled={isApplying}
-            className="px-4 py-2.5 bg-gradient-to-r from-indigo-500 to-purple-600 hover:from-indigo-600 hover:to-purple-700 disabled:opacity-50 text-white text-xs font-bold rounded-2xl shadow-lg shadow-indigo-500/30 transition cursor-pointer flex items-center gap-2 shrink-0 touch-press"
-            title="将当前映射表与可用代理模板进行交叉组合，全量同步生成/更新轮播直播线路"
+            aria-busy={isApplying}
+            title="扫描并同步全部轮播映射与代理"
+            className="inline-flex items-center gap-2 rounded-lg border border-indigo-200 px-3 py-2 text-xs font-semibold text-indigo-800 hover:bg-indigo-50 disabled:opacity-50"
           >
-            <Sparkles className={`w-4 h-4 ${isApplying ? "animate-spin" : ""}`} />
-            <span>{isApplying ? "正在同步生成..." : "一键应用生成所有轮播源"}</span>
+            <RefreshCw className={`size-4 ${isApplying ? "animate-spin" : ""}`} />
+            {isApplying ? "同步中…" : "同步全部轮播源"}
           </button>
         </div>
-      </div>
+      </header>
 
       {/* Main Tab Navigation */}
       <div className="grid grid-cols-3 sm:flex sm:items-center gap-1.5 sm:gap-2 border-b border-slate-200 pb-3" id="carousel_hub_tabs">
         <button
           type="button"
           onClick={() => setActiveTab("channels")}
+          aria-pressed={activeTab === "channels"}
           className={`px-1.5 sm:px-4 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl text-[11px] sm:text-xs font-bold transition flex items-center justify-center sm:justify-start gap-1 sm:gap-2 cursor-pointer touch-press w-full sm:w-auto ${
             activeTab === "channels"
               ? "bg-slate-900 text-white shadow-md shadow-slate-900/20"
@@ -261,6 +212,7 @@ export const CarouselHubView: React.FC<CarouselHubViewProps> = ({
         <button
           type="button"
           onClick={() => setActiveTab("proxies")}
+          aria-pressed={activeTab === "proxies"}
           className={`px-1.5 sm:px-4 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl text-[11px] sm:text-xs font-bold transition flex items-center justify-center sm:justify-start gap-1 sm:gap-2 cursor-pointer touch-press w-full sm:w-auto ${
             activeTab === "proxies"
               ? "bg-slate-900 text-white shadow-md shadow-slate-900/20"
@@ -281,6 +233,7 @@ export const CarouselHubView: React.FC<CarouselHubViewProps> = ({
         <button
           type="button"
           onClick={() => setActiveTab("export")}
+          aria-pressed={activeTab === "export"}
           className={`px-1.5 sm:px-4 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl text-[11px] sm:text-xs font-bold transition flex items-center justify-center sm:justify-start gap-1 sm:gap-2 cursor-pointer touch-press w-full sm:w-auto ${
             activeTab === "export"
               ? "bg-slate-900 text-white shadow-md shadow-slate-900/20"
@@ -296,7 +249,9 @@ export const CarouselHubView: React.FC<CarouselHubViewProps> = ({
 
       {/* Tab Panels with Instant Switch */}
       <div className={activeTab === "channels" ? "animate-fade-in" : "hidden"}>
-        <CarouselChannelView 
+        <CarouselChannelView
+          isActive={activeTab === "channels"}
+          syncRevision={syncRevision}
           fetchData={async () => {
             await fetchData();
             await loadStats();
@@ -306,7 +261,9 @@ export const CarouselHubView: React.FC<CarouselHubViewProps> = ({
       </div>
 
       <div className={activeTab === "proxies" ? "animate-fade-in" : "hidden"}>
-        <CarouselProxyView 
+        <CarouselProxyView
+          isActive={activeTab === "proxies"}
+          syncRevision={syncRevision}
           fetchData={async () => {
             await fetchData();
             await loadStats();
@@ -363,7 +320,7 @@ export const CarouselHubView: React.FC<CarouselHubViewProps> = ({
                 className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-medium focus:ring-2 focus:ring-indigo-500/50 outline-none"
               >
                 <option value="active">仅导出正常在线源 (推荐)</option>
-                <option value="">全部状态 (含未检测/超时)</option>
+                <option value="all">全部状态（含未检测和失效）</option>
               </select>
             </div>
 
@@ -404,9 +361,13 @@ export const CarouselHubView: React.FC<CarouselHubViewProps> = ({
               </div>
 
               <div className="bg-slate-950/90 border border-slate-800 rounded-xl p-3 flex items-center justify-between gap-3">
-                <code className="text-xs text-indigo-200 font-mono break-all truncate">
-                  {getExportUrl(exportFormat)}
-                </code>
+                <input
+                  aria-label="订阅地址"
+                  readOnly
+                  value={getExportUrl(exportFormat)}
+                  onFocus={event => event.currentTarget.select()}
+                  className="w-full min-w-0 bg-transparent font-mono text-xs text-indigo-200"
+                />
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5 pt-1">

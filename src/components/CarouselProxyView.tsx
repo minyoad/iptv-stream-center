@@ -34,6 +34,7 @@ import {
 } from "lucide-react";
 import { authFetch as fetch, safeJson } from "../utils/api";
 import { PRESET_CAROUSEL_PLATFORMS, getPlatformBadge } from "../utils/carouselPlatforms";
+import { formatProxyUrl, normalizePlatform } from "../utils/carousel";
 
 export interface CarouselDisabledRule {
   id: string;
@@ -105,14 +106,13 @@ let cachedDisabledRules: CarouselDisabledRule[] | null = getCachedItem<CarouselD
 let cachedDiscoveryRules: any[] | null = null;
 let cachedPresets: any | null = null;
 
-export const CarouselProxyView = ({ fetchData }: { fetchData: () => void }) => {
+export const CarouselProxyView = ({ fetchData, isActive = true, syncRevision = 0 }: { fetchData: () => void; isActive?: boolean; syncRevision?: number }) => {
   const [activeTab, setActiveTab] = useState<"proxies" | "disabledRules" | "test">("proxies");
   const [proxies, setProxies] = useState<any[]>(() => cachedProxies || []);
   const [disabledRules, setDisabledRules] = useState<CarouselDisabledRule[]>(() => cachedDisabledRules || []);
   const [discoveryRules, setDiscoveryRules] = useState<any[]>(() => cachedDiscoveryRules || []);
   const [loading, setLoading] = useState(() => !cachedProxies);
   const [rulesLoading, setRulesLoading] = useState(() => !cachedDisabledRules);
-  const [hideBlocked, setHideBlocked] = useState(true);
   
   // Toast notification state
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" | "info" } | null>(null);
@@ -159,11 +159,14 @@ export const CarouselProxyView = ({ fetchData }: { fetchData: () => void }) => {
   };
 
   // Proxy management state
+  const [savingProxy, setSavingProxy] = useState(false);
+  const [showProxyForm, setShowProxyForm] = useState(false);
+  const proxyTemplateRef = useRef<HTMLInputElement>(null);
   const [editingProxyId, setEditingProxyId] = useState<string | null>(null);
   const [proxyForm, setProxyForm] = useState({ platform: "yy", customPlatform: "", urlTemplate: "", status: "active" });
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedPlatformFilter, setSelectedPlatformFilter] = useState("all");
-  const [statusFilter, setStatusFilter] = useState<"all" | "active" | "inactive" | "blocked">("all");
+  const [statusFilter, setStatusFilter] = useState<"all" | "active" | "inactive" | "blocked">("active");
   const [sortKey, setSortKey] = useState<"platform" | "urlTemplate">("platform");
   const [testing, setTesting] = useState(false);
   const [scanning, setScanning] = useState(false);
@@ -223,24 +226,28 @@ export const CarouselProxyView = ({ fetchData }: { fetchData: () => void }) => {
   const [presetForm, setPresetForm] = useState("");
 
   useEffect(() => {
+    if (!isActive) return;
     loadData(Boolean(cachedProxies));
     loadDisabledRules(Boolean(cachedDisabledRules));
     loadDiscoveryRules();
     fetchSettings();
-  }, []);
+  }, [isActive, syncRevision]);
 
   const loadData = async (silent = false) => {
     try {
       if (!silent && !cachedProxies) setLoading(true);
       const res = await fetch("/api/carousel-proxies");
       const data = await safeJson(res, []);
-      const list = Array.isArray(data) ? data : [];
+      if (!res.ok || !Array.isArray(data)) throw new Error("代理列表加载失败");
+      const list = data;
       cachedProxies = list;
       try { localStorage.setItem(PROXIES_CACHE_KEY, JSON.stringify(list)); } catch {}
       setProxies(list);
+      const ids = new Set(list.map(proxy => proxy.id));
+      setSelectedProxyIds(previous => previous.filter(id => ids.has(id)));
     } catch (e) {
       console.error(e);
-      if (!cachedProxies) setProxies([]);
+      if (!silent) showToast("代理列表加载失败，请重试。", "error");
     } finally {
       setLoading(false);
     }
@@ -323,40 +330,47 @@ export const CarouselProxyView = ({ fetchData }: { fetchData: () => void }) => {
   };
 
   // --- Proxy CRUD ---
-  const effectiveProxyFormPlatform = proxyForm.platform === "custom" 
-    ? (proxyForm.customPlatform.trim().toLowerCase() || "custom") 
-    : proxyForm.platform;
+  const effectiveProxyFormPlatform = normalizePlatform(proxyForm.platform === "custom" ? proxyForm.customPlatform : proxyForm.platform);
+
+  const openProxyForm = (proxy?: { id: string; platform: string; urlTemplate: string; status: string }) => {
+    const isPreset = proxy && PRESET_CAROUSEL_PLATFORMS.some(item => item.value === proxy.platform);
+    setEditingProxyId(proxy?.id || null);
+    setProxyForm(proxy ? {
+      platform: isPreset ? proxy.platform : "custom",
+      customPlatform: isPreset ? "" : proxy.platform,
+      urlTemplate: proxy.urlTemplate,
+      status: proxy.status
+    } : { platform: "yy", customPlatform: "", urlTemplate: "", status: "active" });
+    setShowProxyForm(true);
+    requestAnimationFrame(() => {
+      proxyTemplateRef.current?.focus({ preventScroll: true });
+      proxyTemplateRef.current?.scrollIntoView({ block: "center" });
+    });
+  };
 
   const saveProxy = async () => {
-    if (!proxyForm.urlTemplate) return showToast("请输入代理模板 URL", "error");
-    if (!effectiveProxyFormPlatform) return showToast("请选择或输入平台代码", "error");
+    const template = proxyForm.urlTemplate.trim();
+    if (savingProxy || !template || !effectiveProxyFormPlatform) return;
+    setSavingProxy(true);
     try {
-      const payload = {
-        platform: effectiveProxyFormPlatform,
-        urlTemplate: proxyForm.urlTemplate.trim(),
-        status: proxyForm.status
-      };
-      if (editingProxyId) {
-        await fetch(`/api/carousel-proxies/${editingProxyId}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
-        });
-        showToast("代理模板已更新", "success");
-      } else {
-        await fetch("/api/carousel-proxies", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
-        });
-        showToast("代理模板已添加", "success");
-      }
+      const res = await fetch(editingProxyId ? `/api/carousel-proxies/${editingProxyId}` : "/api/carousel-proxies", {
+        method: editingProxyId ? "PUT" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ platform: effectiveProxyFormPlatform, urlTemplate: template, status: proxyForm.status })
+      });
+      const data = await safeJson(res);
+      if (!res.ok) throw new Error(data.error || "保存代理失败");
+      // An unsuccessful availability test still saves the edited template, as inactive.
+      if (data.success === false && data.status !== "inactive") throw new Error(data.error || "保存代理失败");
+      setShowProxyForm(false);
       setEditingProxyId(null);
-      setProxyForm({ platform: "yy", customPlatform: "", urlTemplate: "", status: "active" });
-      loadData();
-    } catch (e: any) {
-      console.error(e);
-      showToast("保存失败: " + (e?.message || "网络错误"), "error");
+      if (data.success === false) showToast(`模板已保存为停用。 ${data.error || "代理测活未通过。"}`, "info");
+      else showToast(editingProxyId ? "代理模板已更新" : "代理模板已添加", "success");
+      await Promise.all([loadData(), fetchData()]);
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "保存代理失败", "error");
+    } finally {
+      setSavingProxy(false);
     }
   };
 
@@ -892,7 +906,20 @@ export const CarouselProxyView = ({ fetchData }: { fetchData: () => void }) => {
 
   const blockedProxies = proxies.filter(p => checkProxyBlockedStatus(p).isBlocked);
   const blockedProxiesCount = blockedProxies.length;
-  const visibleProxies = proxies.filter(p => !hideBlocked || !checkProxyBlockedStatus(p).isBlocked);
+  const blockedIds = new Set(blockedProxies.map(proxy => proxy.id));
+  const effectiveHideBlocked = statusFilter !== "blocked";
+  const showBlockedProxies = () => {
+    setStatusFilter("blocked");
+    setIsToolsDropdownOpen(false);
+  };
+  const toggleBlockedProxies = () => {
+    if (effectiveHideBlocked) showBlockedProxies();
+    else {
+      setStatusFilter("active");
+      setIsToolsDropdownOpen(false);
+    }
+  };
+  const visibleProxies = proxies.filter(p => !effectiveHideBlocked || !blockedIds.has(p.id));
 
   const filteredVisibleProxies = visibleProxies
     .filter(p => {
@@ -914,6 +941,8 @@ export const CarouselProxyView = ({ fetchData }: { fetchData: () => void }) => {
     })
     .sort((a, b) => sortKey === "urlTemplate" ? (a.urlTemplate || "").localeCompare(b.urlTemplate || "") : (a.platform || "").localeCompare(b.platform || ""));
 
+  const filteredProxyIds = new Set(filteredVisibleProxies.map(proxy => proxy.id));
+  const hiddenProxySelection = selectedProxyIds.filter(id => !filteredProxyIds.has(id)).length;
   const isAllVisibleSelected = filteredVisibleProxies.length > 0 && filteredVisibleProxies.every(p => selectedProxyIds.includes(p.id));
 
   const toggleSelectAllVisible = () => {
@@ -960,7 +989,7 @@ export const CarouselProxyView = ({ fetchData }: { fetchData: () => void }) => {
               <Layers className="w-3.5 h-3.5 shrink-0" />
               <span>代理模板</span>
               <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-indigo-50 text-indigo-600 font-bold">
-                {hideBlocked ? visibleProxies.length : proxies.length}
+                {filteredVisibleProxies.length}
               </span>
             </button>
 
@@ -998,6 +1027,85 @@ export const CarouselProxyView = ({ fetchData }: { fetchData: () => void }) => {
         {/* Tab 1: Proxies Management */}
         {activeTab === "proxies" && (
           <div className="p-0">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-3">
+              <span className="text-xs text-slate-600">当前显示 {filteredVisibleProxies.length} / {proxies.length} 个代理{statusFilter === "active" && " · 仅已启用"}</span>
+              <button type="button" disabled={showProxyForm || savingProxy} onClick={() => openProxyForm()} className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">
+                <Plus className="size-4" />添加代理
+              </button>
+            </div>
+            {/* Add / Edit Proxy Form */}
+            {showProxyForm && (
+            <form onSubmit={event => { event.preventDefault(); void saveProxy(); }} className="border-b border-indigo-100 bg-indigo-50/40 p-4">
+              <h3 className="mb-3 text-sm font-semibold text-slate-900">{editingProxyId ? "编辑代理模板" : "添加代理模板"}</h3>
+              <fieldset disabled={savingProxy} className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-12 gap-3 items-end">
+                <div className="sm:col-span-1 md:col-span-4">
+                  <label className="block text-xs font-bold text-slate-500 mb-1">平台标识</label>
+                  <select
+                    value={proxyForm.platform}
+                    onChange={e => setProxyForm({ ...proxyForm, platform: e.target.value })}
+                    className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-sm font-bold text-slate-800"
+                  >
+                    {PRESET_CAROUSEL_PLATFORMS.map(p => (
+                      <option key={p.value} value={p.value}>{p.label}</option>
+                    ))}
+                    {extraCustomPlatforms.map(p => (
+                      <option key={p} value={p}>{p.toUpperCase()} (已存在平台)</option>
+                    ))}
+                    <option value="custom">+ 自定义平台标识...</option>
+                  </select>
+                </div>
+
+                {proxyForm.platform === "custom" && (
+                  <div className="sm:col-span-1 md:col-span-3">
+                    <label className="block text-xs font-bold text-slate-500 mb-1">自定义平台代码</label>
+                    <input
+                      type="text"
+                      value={proxyForm.customPlatform}
+                      onChange={e => setProxyForm({ ...proxyForm, customPlatform: e.target.value })}
+                      placeholder="例如: zhibo8"
+                      className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-sm font-mono font-bold"
+                    />
+                  </div>
+                )}
+
+                <div className={proxyForm.platform === "custom" ? "sm:col-span-2 md:col-span-3" : "sm:col-span-1 md:col-span-6"}>
+                  <label htmlFor="carousel-proxy-template" className="block text-xs font-bold text-slate-500 mb-1">代理模板 URL (使用 {'{}'} 代表频道 ID)</label>
+                  <input
+                    type="text"
+                    id="carousel-proxy-template"
+                    ref={proxyTemplateRef}
+                    value={proxyForm.urlTemplate}
+                    onChange={e => setProxyForm({ ...proxyForm, urlTemplate: e.target.value })}
+                    placeholder="例如: https://lunbo.freetv.top/yy/{}"
+                    className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-sm font-mono"
+                  />
+                  {proxyForm.urlTemplate.trim() && <p className="mt-1 break-all text-xs text-slate-600">
+                    示例（直播间 12345） {formatProxyUrl(proxyForm.urlTemplate, "12345")}
+                  </p>}
+                </div>
+
+                <div className="col-span-full flex flex-wrap justify-end gap-2">
+                  <button
+                    type="submit"
+                    disabled={!proxyForm.urlTemplate.trim() || !effectiveProxyFormPlatform}
+                    className="px-4 py-2 bg-indigo-600 text-white rounded-lg font-bold text-sm hover:bg-indigo-700 flex items-center justify-center shrink-0 transition whitespace-nowrap"
+                  >
+                    <Plus className="w-4 h-4 mr-1.5" />
+                    {savingProxy ? "保存中…" : "保存"}
+                  </button>
+                    <button type="button"
+                      onClick={() => {
+                        setShowProxyForm(false);
+                        setEditingProxyId(null);
+                      }}
+                      className="px-4 py-2 bg-slate-200 text-slate-600 rounded-lg font-bold text-sm hover:bg-slate-300 shrink-0 transition whitespace-nowrap"
+                    >
+                      取消
+                    </button>
+                </div>
+              </fieldset>
+            </form>
+            )}
             {/* Streamlined Responsive Toolbar */}
             <div className="p-3 sm:p-4 bg-white border-b border-slate-100 space-y-3">
               {/* Top Controls Row */}
@@ -1087,7 +1195,7 @@ export const CarouselProxyView = ({ fetchData }: { fetchData: () => void }) => {
                       已禁用 ({visibleProxies.filter(p => p.status !== 'active' && !checkProxyBlockedStatus(p).isBlocked).length})
                     </option>
                     <option value="blocked">
-                      规则屏蔽 ({visibleProxies.filter(p => checkProxyBlockedStatus(p).isBlocked).length})
+                      规则屏蔽 ({blockedProxiesCount})
                     </option>
                   </select>
 
@@ -1183,15 +1291,12 @@ export const CarouselProxyView = ({ fetchData }: { fetchData: () => void }) => {
 
                           {blockedProxiesCount > 0 && (
                             <button
-                              onClick={() => {
-                                setIsToolsDropdownOpen(false);
-                                setHideBlocked(!hideBlocked);
-                              }}
+                              onClick={toggleBlockedProxies}
                               className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center justify-between text-slate-700 font-bold"
                             >
                               <div className="flex items-center gap-2">
-                                {hideBlocked ? <Eye className="w-3.5 h-3.5 text-amber-600" /> : <EyeOff className="w-3.5 h-3.5 text-slate-500" />}
-                                <span>{hideBlocked ? "显示全部已禁用代理" : "自动隐藏已禁用代理"}</span>
+                                {effectiveHideBlocked ? <Eye className="w-3.5 h-3.5 text-amber-600" /> : <EyeOff className="w-3.5 h-3.5 text-slate-500" />}
+                                <span>{effectiveHideBlocked ? "查看规则屏蔽的代理" : "返回已启用代理"}</span>
                               </div>
                               <span className="text-[10px] text-slate-400">({blockedProxiesCount})</span>
                             </button>
@@ -1322,17 +1427,17 @@ export const CarouselProxyView = ({ fetchData }: { fetchData: () => void }) => {
                   <div className="flex items-center gap-1.5 text-amber-800 font-medium truncate">
                     <ShieldAlert className="w-3.5 h-3.5 text-amber-600 shrink-0" />
                     <span className="truncate">
-                      {hideBlocked
+                      {effectiveHideBlocked
                         ? `已根据黑名单规则自动隐藏 ${blockedProxiesCount} 个违规代理`
                         : `当前列表中包含 ${blockedProxiesCount} 个命中黑名单规则的代理`}
                     </span>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
                     <button
-                      onClick={() => setHideBlocked(!hideBlocked)}
+                      onClick={toggleBlockedProxies}
                       className="text-indigo-600 hover:text-indigo-800 font-bold underline cursor-pointer"
                     >
-                      {hideBlocked ? "显示" : "隐藏"}
+                      {effectiveHideBlocked ? "显示" : "隐藏"}
                     </button>
                     <span className="text-slate-300">|</span>
                     <button
@@ -1373,13 +1478,13 @@ export const CarouselProxyView = ({ fetchData }: { fetchData: () => void }) => {
               <div className="p-3 bg-indigo-50 border-b border-indigo-100 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
                   <span className="text-xs font-bold text-indigo-900 bg-white px-2.5 py-1 rounded-lg border border-indigo-200 shadow-xs">
-                    已勾选 {selectedProxyIds.length} 个代理模板
+                    已选 {selectedProxyIds.length} 个代理{hiddenProxySelection > 0 && `，${hiddenProxySelection} 个不在当前筛选中`}
                   </span>
                   <button
                     onClick={() => setSelectedProxyIds([])}
                     className="text-xs text-indigo-600 hover:text-indigo-800 font-bold underline cursor-pointer"
                   >
-                    取消全选
+                    清空选择
                   </button>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -1430,7 +1535,7 @@ export const CarouselProxyView = ({ fetchData }: { fetchData: () => void }) => {
                     onChange={toggleSelectAllVisible}
                     className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 w-4 h-4 shrink-0"
                   />
-                  <span className="truncate">本页全选 ({filteredVisibleProxies.length})</span>
+                  <span className="truncate">全选当前筛选 ({filteredVisibleProxies.length})</span>
                 </label>
                 <span className="text-[11px] text-slate-400 font-normal shrink-0">
                   共 {visibleProxies.length} 个代理
@@ -1557,15 +1662,8 @@ export const CarouselProxyView = ({ fetchData }: { fetchData: () => void }) => {
                         </button>
 
                         <button
-                          onClick={() => {
-                            setEditingProxyId(p.id);
-                            const isPreset = PRESET_CAROUSEL_PLATFORMS.some(pre => pre.value === p.platform);
-                            if (isPreset) {
-                              setProxyForm({ platform: p.platform, customPlatform: "", urlTemplate: p.urlTemplate, status: p.status });
-                            } else {
-                              setProxyForm({ platform: "custom", customPlatform: p.platform, urlTemplate: p.urlTemplate, status: p.status });
-                            }
-                          }}
+                          onClick={() => openProxyForm(p)}
+                          disabled={savingProxy}
                           className="p-2 text-slate-500 hover:text-indigo-600 bg-slate-100 hover:bg-slate-200 rounded-lg transition shrink-0 cursor-pointer"
                           title="编辑"
                         >
@@ -1596,10 +1694,10 @@ export const CarouselProxyView = ({ fetchData }: { fetchData: () => void }) => {
 
               {filteredVisibleProxies.length === 0 && !loading && (
                 <div className="text-center py-10 text-slate-400 bg-white rounded-xl border border-slate-200 p-4">
-                  {proxies.length > 0 && blockedProxiesCount > 0 && hideBlocked ? (
+                  {proxies.length > 0 && blockedProxiesCount > 0 && effectiveHideBlocked ? (
                     <div>
                       <p>已根据禁用规则自动隐藏 {blockedProxiesCount} 个被禁用代理。</p>
-                      <button onClick={() => setHideBlocked(false)} className="text-indigo-600 underline font-bold mt-2 text-xs cursor-pointer">
+                      <button onClick={showBlockedProxies} className="text-indigo-600 underline font-bold mt-2 text-xs cursor-pointer">
                         点击查看已隐藏代理
                       </button>
                     </div>
@@ -1621,7 +1719,7 @@ export const CarouselProxyView = ({ fetchData }: { fetchData: () => void }) => {
                         checked={isAllVisibleSelected}
                         onChange={toggleSelectAllVisible}
                         className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer w-4 h-4"
-                        title="全选 / 取消全选"
+                        title="全选 / 清空选择"
                       />
                     </th>
                     <th className="px-4 py-3 w-32 whitespace-nowrap">平台</th>
@@ -1739,15 +1837,8 @@ export const CarouselProxyView = ({ fetchData }: { fetchData: () => void }) => {
 
                             {/* Edit */}
                             <button 
-                              onClick={() => {
-                                setEditingProxyId(p.id);
-                                const isPreset = PRESET_CAROUSEL_PLATFORMS.some(pre => pre.value === p.platform);
-                                if (isPreset) {
-                                  setProxyForm({ platform: p.platform, customPlatform: "", urlTemplate: p.urlTemplate, status: p.status });
-                                } else {
-                                  setProxyForm({ platform: "custom", customPlatform: p.platform, urlTemplate: p.urlTemplate, status: p.status });
-                                }
-                              }} 
+                              onClick={() => openProxyForm(p)}
+                          disabled={savingProxy}
                               className="p-1.5 text-slate-400 hover:text-indigo-600 transition rounded hover:bg-slate-100 cursor-pointer"
                               title="编辑"
                             >
@@ -1780,10 +1871,10 @@ export const CarouselProxyView = ({ fetchData }: { fetchData: () => void }) => {
                   {filteredVisibleProxies.length === 0 && !loading && (
                     <tr>
                       <td colSpan={5} className="text-center py-8 text-slate-400">
-                        {proxies.length > 0 && blockedProxiesCount > 0 && hideBlocked ? (
+                        {proxies.length > 0 && blockedProxiesCount > 0 && effectiveHideBlocked ? (
                           <span>
                             已根据禁用规则自动隐藏 {blockedProxiesCount} 个被禁用代理。
-                            <button onClick={() => setHideBlocked(false)} className="text-indigo-600 underline font-bold ml-2 cursor-pointer">
+                            <button onClick={showBlockedProxies} className="text-indigo-600 underline font-bold ml-2 cursor-pointer">
                               点击查看已隐藏代理
                             </button>
                           </span>
@@ -1797,72 +1888,7 @@ export const CarouselProxyView = ({ fetchData }: { fetchData: () => void }) => {
               </table>
             </div>
 
-            {/* Add / Edit Proxy Form */}
-            <div className="p-4 bg-slate-50/50 border-t border-slate-100">
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-12 gap-3 items-end">
-                <div className="sm:col-span-1 md:col-span-4">
-                  <label className="block text-xs font-bold text-slate-500 mb-1">平台标识</label>
-                  <select 
-                    value={proxyForm.platform} 
-                    onChange={e => setProxyForm({ ...proxyForm, platform: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-sm font-bold text-slate-800"
-                  >
-                    {PRESET_CAROUSEL_PLATFORMS.map(p => (
-                      <option key={p.value} value={p.value}>{p.label}</option>
-                    ))}
-                    {extraCustomPlatforms.map(p => (
-                      <option key={p} value={p}>{p.toUpperCase()} (已存在平台)</option>
-                    ))}
-                    <option value="custom">+ 自定义平台标识...</option>
-                  </select>
-                </div>
 
-                {proxyForm.platform === "custom" && (
-                  <div className="sm:col-span-1 md:col-span-3">
-                    <label className="block text-xs font-bold text-slate-500 mb-1">自定义平台代码</label>
-                    <input 
-                      type="text" 
-                      value={proxyForm.customPlatform}
-                      onChange={e => setProxyForm({ ...proxyForm, customPlatform: e.target.value })}
-                      placeholder="例如: zhibo8"
-                      className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-sm font-mono font-bold"
-                    />
-                  </div>
-                )}
-
-                <div className={proxyForm.platform === "custom" ? "sm:col-span-2 md:col-span-3" : "sm:col-span-1 md:col-span-6"}>
-                  <label className="block text-xs font-bold text-slate-500 mb-1">代理模板 URL (使用 {'{}'} 代表频道 ID)</label>
-                  <input 
-                    type="text" 
-                    value={proxyForm.urlTemplate}
-                    onChange={e => setProxyForm({ ...proxyForm, urlTemplate: e.target.value })}
-                    placeholder="例如: https://lunbo.freetv.top/yy/{}"
-                    className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-sm font-mono"
-                  />
-                </div>
-
-                <div className="sm:col-span-2 md:col-span-2 flex gap-2">
-                  <button 
-                    onClick={saveProxy}
-                    className="flex-1 px-4 py-2 bg-indigo-600 text-white rounded-lg font-bold text-sm hover:bg-indigo-700 flex items-center justify-center shrink-0 transition whitespace-nowrap"
-                  >
-                    <Plus className="w-4 h-4 mr-1.5" />
-                    {editingProxyId ? "保存修改" : "添加代理模板"}
-                  </button>
-                  {editingProxyId && (
-                    <button 
-                      onClick={() => {
-                        setEditingProxyId(null);
-                        setProxyForm({ platform: "yy", customPlatform: "", urlTemplate: "", status: "active" });
-                      }} 
-                      className="px-4 py-2 bg-slate-200 text-slate-600 rounded-lg font-bold text-sm hover:bg-slate-300 shrink-0 transition whitespace-nowrap"
-                    >
-                      取消
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
           </div>
         )}
 
