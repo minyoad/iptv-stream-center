@@ -631,6 +631,7 @@ export const REGIONAL_TV_BRANDS: Record<string, string> = {
   "东森电影": "台湾",
   "中天新闻": "台湾",
   "中天综合": "台湾",
+  "TVBS": "台湾",
   "TVBS新闻": "台湾",
   "TVBS欢乐": "台湾",
   "三立台湾": "台湾",
@@ -1383,22 +1384,16 @@ export function determineSmartTargetGroups(
     matches.push("央视频道");
   }
 
-  // 2. Satellite TV / 卫视
-  const isSat = channelName.includes("卫视");
-  if (isSat) {
-    matches.push("卫视频道");
-  }
-
-  // 3. 4K/8K
-  if (upper.includes("4K") || upper.includes("8K") || upper.includes("超高清") || upper.includes("UHD")) {
-    matches.push("4K超清");
-  }
-
-  // 4. HK / Macao / Taiwan
   const isHkMoTw = /翡翠|明珠|TVB|凤凰|澳视|华视|台视|中视|三立|东森|HBO|星空|年代|纬来|靖天|龙祥|ViuTV|HOY/i.test(channelName) ||
     detectedProvince === "香港" || detectedProvince === "澳门" || detectedProvince === "台湾";
   if (isHkMoTw) {
     matches.push("港澳台");
+  } else if (channelName.includes("卫视")) {
+    matches.push("卫视频道");
+  }
+
+  if (upper.includes("4K") || upper.includes("8K") || upper.includes("超高清") || upper.includes("UHD")) {
+    matches.push("4K超清");
   }
 
   // 5. Sports
@@ -1432,49 +1427,13 @@ export function determineSmartTargetGroups(
   return matches;
 }
 
-/**
- * Clean & Normalize Channel Name for Smart Organize
- */
-export function cleanChannelNameForSmartOrganize(
-  originalName: string,
-  options: {
-    stripResolution?: boolean;
-    extractIspAndProvince?: boolean;
-    normalizeCctv?: boolean;
-    normalizeSatTv?: boolean;
-  } = {},
-  stripBitrateFn?: (name: string) => string,
-  normalizeChannelNameFn?: (name: string) => string
-): string {
-  if (!originalName) return "";
-  let name = originalName.trim();
-
-  if (options.stripResolution !== false) {
-    if (stripBitrateFn) {
-      name = stripBitrateFn(name);
-    } else {
-      name = stripNoiseForDetection(name);
-    }
+// Strip only a trailing technical tag with a clear delimiter. IPTV, 4K, 8K and
+// 超高清 can be part of a channel's identity.
+export function stripSmartOrganizeQualitySuffix(name: string): string {
+  const tag = /(?:[\s_-]+(?:1080[pi]|720[pi]|576[pi]|480[pi]|HD|FHD|SD|HEVC|H\.?26[45]|[56]0fps|\d+(?:\.\d+)?Mbps)|[[(（【]\s*(?:1080[pi]|720[pi]|576[pi]|480[pi]|HD|FHD|SD|HEVC|H\.?26[45]|[56]0fps|\d+(?:\.\d+)?Mbps)\s*[\])）】])$/i;
+  let cleaned = name.trim();
+  while (tag.test(cleaned)) {
+    cleaned = cleaned.replace(tag, "").trimEnd();
   }
-
-  if (options.extractIspAndProvince !== false) {
-    name = name.replace(/(?:\s+|-|_)*(?:移动|电信|联通|广电|华数|歌华|BGP|内网|组播|单播)+(?:\s+|-|_)*/gi, " ");
-  }
-
-  if (options.normalizeCctv !== false && /^cctv/i.test(name.trim())) {
-    const normKey = normalizeChannelNameFn ? normalizeChannelNameFn(name) : name.toLowerCase().replace(/[-_.\s]+/g, "");
-    if (STANDARD_CCTV_NAME_MAP[normKey]) {
-      return STANDARD_CCTV_NAME_MAP[normKey];
-    }
-  }
-
-  if (options.normalizeSatTv !== false && name.includes("卫视")) {
-    const matchSat = name.match(/([\u4e00-\u9fa5]{2,6}卫视)/);
-    if (matchSat) {
-      return matchSat[1];
-    }
-  }
-
-  name = name.replace(/^[\s\-_:,，;；]+|[\s\-_:,，;；]+$/g, "").trim();
-  return name || originalName;
+  return cleaned || name;
 }

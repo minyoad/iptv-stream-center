@@ -48,9 +48,10 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
   const [groupingMode, setGroupingMode] = useState<"smart" | "province_only" | "keep_existing">("smart");
   const [provinceNameFormat, setProvinceNameFormat] = useState<"raw" | "suffix_local" | "suffix_province" | "suffix_channel">("raw");
   const [allowMultiGroup, setAllowMultiGroup] = useState(true);
+  const [renameChannels, setRenameChannels] = useState(false);
   const [normalizeCctv, setNormalizeCctv] = useState(true);
   const [normalizeSatTv, setNormalizeSatTv] = useState(true);
-  const [stripResolution, setStripResolution] = useState(true);
+  const [stripResolution, setStripResolution] = useState(false);
   const [extractIspAndProvince, setExtractIspAndProvince] = useState(true);
   const [onlyLocalChannels, setOnlyLocalChannels] = useState(false);
 
@@ -124,6 +125,7 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
           groupingMode,
           provinceNameFormat,
           allowMultiGroup,
+          renameChannels,
           normalizeCctv,
           normalizeSatTv,
           stripResolution,
@@ -172,6 +174,7 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
             groupingMode,
             provinceNameFormat,
             allowMultiGroup,
+            renameChannels,
             normalizeCctv,
             normalizeSatTv,
             stripResolution,
@@ -472,18 +475,31 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
                   <h4 className="text-xs font-bold text-slate-800">2. 频道命名格式规范化处理</h4>
                 </div>
 
+                <label className="flex items-start gap-2.5">
+                  <input
+                    type="checkbox"
+                    checked={renameChannels}
+                    onChange={(e) => setRenameChannels(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 text-indigo-600 border-slate-300 rounded focus:ring-indigo-500"
+                  />
+                  <span className="text-xs font-bold text-slate-800">
+                    允许修改频道名称
+                    <span className="block text-[11px] font-medium text-slate-500">默认保留原名，仍可整理分组和补充频道资料。</span>
+                  </span>
+                </label>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <label className="flex items-start gap-2.5 p-3 rounded-xl bg-white border border-slate-200 hover:border-slate-300 cursor-pointer transition">
                     <input
                       type="checkbox"
-                      checked={normalizeCctv}
+                      disabled={!renameChannels}
+                      checked={renameChannels && normalizeCctv}
                       onChange={(e) => setNormalizeCctv(e.target.checked)}
                       className="mt-0.5 w-4 h-4 text-indigo-600 border-slate-300 rounded focus:ring-indigo-500 cursor-pointer"
                     />
                     <div>
                       <span className="text-xs font-bold text-slate-800 block">规范 CCTV 央视频道命名</span>
                       <span className="text-[11px] text-slate-500 font-medium">
-                        如将 <span className="font-mono text-indigo-600">CCTV1-HD</span> 规范为 <span className="font-mono font-bold text-slate-900">CCTV-1 综合</span>
+                        如将 <span className="font-mono text-indigo-600">CCTV1</span> 规范为 <span className="font-mono font-bold text-slate-900">CCTV-1 综合</span>
                       </span>
                     </div>
                   </label>
@@ -491,14 +507,15 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
                   <label className="flex items-start gap-2.5 p-3 rounded-xl bg-white border border-slate-200 hover:border-slate-300 cursor-pointer transition">
                     <input
                       type="checkbox"
-                      checked={normalizeSatTv}
+                      disabled={!renameChannels}
+                      checked={renameChannels && normalizeSatTv}
                       onChange={(e) => setNormalizeSatTv(e.target.checked)}
                       className="mt-0.5 w-4 h-4 text-indigo-600 border-slate-300 rounded focus:ring-indigo-500 cursor-pointer"
                     />
                     <div>
                       <span className="text-xs font-bold text-slate-800 block">规范各省卫视及港澳台命名</span>
                       <span className="text-[11px] text-slate-500 font-medium">
-                        如将 <span className="font-mono text-indigo-600">湖南卫视高清</span> 规范为 <span className="font-mono font-bold text-slate-900">湖南卫视</span>，<span className="font-mono text-indigo-600">民视</span> 规范为 <span className="font-mono font-bold text-slate-900">民视无线台</span>
+                        仅使用内置的明确别名，例如「凤凰资讯」整理为「凤凰卫视资讯台」。
                       </span>
                     </div>
                   </label>
@@ -506,14 +523,15 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
                   <label className="flex items-start gap-2.5 p-3 rounded-xl bg-white border border-slate-200 hover:border-slate-300 cursor-pointer transition">
                     <input
                       type="checkbox"
-                      checked={stripResolution}
+                      disabled={!renameChannels}
+                      checked={renameChannels && stripResolution}
                       onChange={(e) => setStripResolution(e.target.checked)}
                       className="mt-0.5 w-4 h-4 text-indigo-600 border-slate-300 rounded focus:ring-indigo-500 cursor-pointer"
                     />
                     <div>
-                      <span className="text-xs font-bold text-slate-800 block">剔除清晰度与码率噪点后缀</span>
+                      <span className="text-xs font-bold text-slate-800 block">移除独立的技术后缀</span>
                       <span className="text-[11px] text-slate-500 font-medium">
-                        移除 1080P/4K/HEVC/60fps/蓝光/超清 等标签
+                        例如 [1080P]、-HEVC，保留 IPTV、4K、8K、超高清和频道编号。
                       </span>
                     </div>
                   </label>
@@ -528,7 +546,7 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
                     <div>
                       <span className="text-xs font-bold text-slate-800 block">自动提取省份与运营商至源属性</span>
                       <span className="text-[11px] text-slate-500 font-medium">
-                        从「北京电信 CCTV1」分离出省份=北京、网别=电信
+                        识别频道名和链接中的省份与运营商，写入源属性。
                       </span>
                     </div>
                   </label>

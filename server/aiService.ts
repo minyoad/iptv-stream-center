@@ -1,7 +1,8 @@
 import { GoogleGenAI, Type } from "@google/genai";
 import fs from "fs";
 import path from "path";
-import { detectProvinceAndIspFromName } from "./geo_channels";
+import { detectProvinceAndIspFromName, stripSmartOrganizeQualitySuffix } from "./geo_channels";
+import { toSimplifiedChinese } from "./utils/text";
 
 export interface LogoCdnSource {
   id: string;
@@ -1041,13 +1042,22 @@ export const BUILTIN_CHANNEL_KNOWLEDGE: StandardChannelInfo[] = [
     epgId: "tvbs_news"
   },
   {
-    keywords: ["tvbs", "tvbs无线台", "tvbs主频", "tvbs欢乐台"],
+    keywords: ["tvbs欢乐台", "tvbs欢乐"],
     standardName: "TVBS 欢乐台",
     category: "港澳台",
     categoryList: ["港澳台", "台湾频道", "影视综艺"],
     logo: `${LOGO_BASE_112}/TVBS.png`,
-    alias: ["TVBS", "TVBS欢乐台", "TVBS 欢乐台", "TVBS HD"],
+    alias: ["TVBS欢乐台", "TVBS 欢乐台", "TVBS欢乐"],
     epgId: "tvbs"
+  },
+  {
+    keywords: ["tvbs精采", "tvbs精彩", "tvbs精采台", "tvbs精彩台"],
+    standardName: "TVBS 精采台",
+    category: "港澳台",
+    categoryList: ["港澳台", "台湾频道"],
+    logo: "",
+    alias: ["TVBS 精采台", "TVBS精彩台", "TVBS精采", "TVBS精彩"],
+    epgId: ""
   },
   {
     keywords: ["中天新闻", "ctitv news", "中天新闻台"],
@@ -1095,25 +1105,25 @@ export const BUILTIN_CHANNEL_KNOWLEDGE: StandardChannelInfo[] = [
     epgId: "pearl"
   },
   {
-    keywords: ["凤凰卫视中文台", "凤凰中文", "凤凰卫视", "phoenix chinese", "凤凰中文台"],
+    keywords: ["凤凰卫视中文台", "凤凰卫视中文", "凤凰中文", "phoenix chinese", "凤凰中文台"],
     standardName: "凤凰卫视中文台",
     category: "港澳台",
-    categoryList: ["港澳台", "新闻资讯"],
+    categoryList: ["港澳台", "香港频道", "新闻资讯"],
     logo: `${LOGO_BASE_FAN}/凤凰中文.png`,
-    alias: ["凤凰卫视", "凤凰卫视中文台", "凤凰中文", "Phoenix Chinese", "凤凰中文HD"],
+    alias: ["凤凰卫视中文台", "凤凰中文", "Phoenix Chinese", "凤凰中文HD"],
     epgId: "phoenix_chinese"
   },
   {
-    keywords: ["凤凰卫视资讯台", "凤凰资讯", "凤凰新闻", "phoenix info", "凤凰资讯台"],
+    keywords: ["凤凰卫视资讯台", "凤凰卫视资讯", "凤凰资讯", "凤凰新闻", "phoenix info", "凤凰资讯台"],
     standardName: "凤凰卫视资讯台",
     category: "港澳台",
-    categoryList: ["港澳台", "新闻资讯"],
+    categoryList: ["港澳台", "香港频道", "新闻资讯"],
     logo: `${LOGO_BASE_FAN}/凤凰资讯.png`,
     alias: ["凤凰资讯", "凤凰卫视资讯台", "凤凰资讯台", "Phoenix InfoNews", "凤凰资讯HD"],
     epgId: "phoenix_info"
   },
   {
-    keywords: ["凤凰卫视香港台", "凤凰香港", "phoenix hk", "凤凰香港台"],
+    keywords: ["凤凰卫视香港台", "凤凰卫视香港", "凤凰香港", "phoenix hk", "凤凰香港台"],
     standardName: "凤凰卫视香港台",
     category: "港澳台",
     categoryList: ["港澳台", "香港频道"],
@@ -1323,9 +1333,58 @@ export function cleanChannelRawName(raw: string): string {
     .trim();
 }
 
+// A matching key only folds script, case and spacing. Keep channel numbers,
+// punctuation and quality markers so different feeds retain different identities.
+export function channelIdentityKey(name: string): string {
+  return toSimplifiedChinese(name.normalize("NFKC")).toLowerCase().replace(/\s+/g, "");
+}
+
+let exactChannelNames: Map<string, StandardChannelInfo | null> | undefined;
+
+export function matchExactBuiltinChannel(name: string): StandardChannelInfo | null {
+  if (!exactChannelNames) {
+    exactChannelNames = new Map();
+    for (const item of BUILTIN_CHANNEL_KNOWLEDGE) {
+      for (const alias of [item.standardName, ...item.alias, ...item.keywords]) {
+        const key = channelIdentityKey(alias);
+        if (!key) continue;
+        if (!exactChannelNames.has(key)) exactChannelNames.set(key, item);
+        else if (exactChannelNames.get(key) !== item) exactChannelNames.set(key, null);
+      }
+    }
+  }
+  return exactChannelNames.get(channelIdentityKey(name)) ?? null;
+}
+
+export function getSmartOrganizeNaming(originalName: string, options: {
+  renameChannels?: boolean;
+  stripResolution?: boolean;
+  normalizeCctv?: boolean;
+  normalizeSatTv?: boolean;
+}) {
+  const canRename = options.renameChannels === true;
+  const cleanedName = stripSmartOrganizeQualitySuffix(originalName);
+  const name = canRename && options.stripResolution === true ? cleanedName : originalName;
+  const builtin = matchExactBuiltinChannel(originalName) || matchExactBuiltinChannel(cleanedName);
+  const canNormalize = canRename && builtin &&
+    (name === cleanedName || options.stripResolution === true) &&
+    (builtin.category === "央视频道" ? options.normalizeCctv !== false :
+      ["卫视频道", "港澳台"].includes(builtin.category) && options.normalizeSatTv !== false);
+  const protectedTokens = channelIdentityKey(name).match(/iptv|超高清|[48]k|\+/g) || [];
+  const canonicalKey = canNormalize ? channelIdentityKey(builtin.standardName) : "";
+  const newName = canNormalize && protectedTokens.every(token => canonicalKey.includes(token))
+    ? builtin.standardName
+    : name;
+  return { newName, builtin };
+}
+
 // Fallback search in builtin channel database with deep fuzzy matching
 export function matchBuiltinChannel(rawName: string): StandardChannelInfo | null {
   if (!rawName || typeof rawName !== "string") return null;
+
+  if (/^(?:凤凰|phoenix|tvbs|tvb)/i.test(channelIdentityKey(rawName))) {
+    return matchExactBuiltinChannel(rawName) || matchExactBuiltinChannel(stripSmartOrganizeQualitySuffix(rawName));
+  }
 
   const rawClean = cleanChannelRawName(rawName);
   const clean = (rawClean || rawName).toLowerCase().replace(/[\s\-_[\]()（）]/g, "").trim();
@@ -1896,7 +1955,7 @@ export async function batchSuggestChannels(
 ${JSON.stringify(chunk.map((c, idx) => ({ index: idx, id: c.id, name: c.name })), null, 2)}
 
 规则要求：
-1. 识别标准电视频道中文名称（去除高清/4K/超清/标清/码率/回放/IPV6/电信/联通/移动等格式标签）。
+1. 保留频道身份。IPTV 3+ 的 IPTV 与加号、4K、8K、超高清、频道号和地区后缀均可能是频道名称的一部分。凤凰卫视中文台、资讯台、香港台，以及 TVBS 新闻台、欢乐台、精采台是独立频道。TVBS 与 TVB 也不同。无法确认身份时保留完整原名，只建议分类，台标和 EPG 留空。
 2. 保持央视频道序号与数字付费频道精确对应（如 CCTV-1 综合、CCTV-13 新闻、CCTV 电视指南、CCTV 兵器科技、CCTV 央视台球、CCTV 女性时尚等归为“央视频道”，严禁错误映射为“中视”或其它频道）。
 3. 严格识别市级/县级/区级地方台（如“蒙城新闻频道”->“蒙城新闻”，“泗县新闻”->“泗县新闻”，“滁州科教”->“滁州科教”归为“地方频道”，严禁将地方台误识别为 CCTV-13 或 CCTV-10 等央视频道）。
 4. 严格输出标准 JSON 数组，每个元素包含 id、standardName、suggestedCategory、epgId、alias、logo、reason。
@@ -1926,7 +1985,8 @@ ${JSON.stringify(chunk.map((c, idx) => ({ index: idx, id: c.id, name: c.name }))
         for (const item of parsedArray) {
           if (item && item.id && item.standardName) {
             const originalCh = chunk.find(c => c.id === item.id);
-            const originalName = originalCh ? originalCh.name : item.standardName;
+            if (!originalCh) continue;
+            const originalName = originalCh.name;
 
             let stdName = String(item.standardName).trim();
             let cat = String(item.suggestedCategory || "其它频道").trim();

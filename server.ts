@@ -100,9 +100,7 @@ import {
   STANDARD_CCTV_NAME_MAP,
   detectProvinceAndIspFromName,
   formatProvinceGroupName,
-  determineSmartTargetGroups,
-  cleanChannelNameForSmartOrganize,
-  stripNoiseForDetection
+  determineSmartTargetGroups
 } from "./server/geo_channels";
 
 import {
@@ -111,6 +109,9 @@ import {
   testAiConnection,
   suggestChannelMetadata,
   batchSuggestChannels,
+  ChannelSuggestion,
+  channelIdentityKey,
+  getSmartOrganizeNaming,
   describeChannelWithAi,
   batchDescribeChannelsWithAi,
   matchBuiltinChannel,
@@ -1475,9 +1476,6 @@ app.get("/api/channels", async (req, res) => {
       const groupingMode = options.groupingMode || "smart"; // "smart" | "province_only" | "keep_existing"
       const provinceNameFormat = options.provinceNameFormat || "raw";
       const allowMultiGroup = options.allowMultiGroup !== false; // Default true
-      const normalizeCctv = options.normalizeCctv !== false;
-      const normalizeSatTv = options.normalizeSatTv !== false;
-      const stripResolution = options.stripResolution !== false;
       const extractIspAndProvince = options.extractIspAndProvince !== false;
       const onlyLocalChannels = options.onlyLocalChannels === true;
 
@@ -1490,7 +1488,7 @@ app.get("/api/channels", async (req, res) => {
       const neededGroupNames = new Set<string>();
 
       // AI Batch Suggestions (if useAi is enabled)
-      let aiMap = new Map<string, any>();
+      const aiMap = new Map<string, ChannelSuggestion>();
       if (useAi && channels.length > 0) {
         try {
           const channelItems = channels.map((c) => ({
@@ -1514,83 +1512,50 @@ app.get("/api/channels", async (req, res) => {
 
         // 1. Detect Province & ISP from original channel title and sources using robust geo engine
         const sourceUrls = (c.sources || []).map((s) => s.url || "").filter(Boolean);
-        const { detectedProvince, detectedIsp } = detectProvinceAndIspFromName(originalName, sourceUrls);
+        const simplifiedName = toSimplifiedChinese(originalName).replace(/\btvbs?\b/gi, brand => brand.toUpperCase());
+        const { newName, builtin } = getSmartOrganizeNaming(originalName, options);
+        const geo = detectProvinceAndIspFromName(simplifiedName, sourceUrls);
+        const builtinRegion = builtin?.categoryList.find(group => ["香港频道", "澳门频道", "台湾频道"].includes(group));
+        const detectedProvince = builtinRegion ? builtinRegion.slice(0, 2) : geo.detectedProvince;
+        const detectedIsp = geo.detectedIsp;
         
         // Explicitly check province/city detection from channel name ONLY
-        const nameProvince = detectProvinceAndIspFromName(originalName).detectedProvince;
+        const nameProvince = detectProvinceAndIspFromName(simplifiedName).detectedProvince;
 
         // If onlyLocalChannels mode is enabled, skip channels that are CCTV, Satellite TV, HK/Macau/Taiwan or have no detected province in channel name
         if (onlyLocalChannels) {
           const upper = originalName.toUpperCase();
-          const isCctvOrSatOrHk = /^CCTV/i.test(upper) || upper.includes("央视") || upper.includes("CGTN") || upper.includes("CETV") || originalName.includes("卫视") || /翡翠|明珠|TVB|凤凰|澳视|华视|台视|中视|三立|东森|HBO|星空/i.test(originalName);
+          const isCctvOrSatOrHk = /^CCTV/i.test(upper) || upper.includes("央视") || upper.includes("CGTN") || upper.includes("CETV") || originalName.includes("卫视") || builtin?.category === "港澳台" || /翡翠|明珠|TVB|凤凰|澳视|华视|台视|中视|三立|东森|HBO|星空/i.test(simplifiedName);
           if (isCctvOrSatOrHk || !nameProvince) {
             return; // Skip non-local channels or channels without explicit province/city keyword in channel name
           }
         }
 
-        // 2. Clean/Normalize Name
-        let newName = cleanChannelNameForSmartOrganize(
-          originalName,
-          {
-            stripResolution,
-            extractIspAndProvince,
-            normalizeCctv,
-            normalizeSatTv
-          },
-          stripBitrateAndResolution,
-          normalizeChannelName
-        );
-
-        // 3. Determine Target Group(s)
-        let targetGroupNames: string[] = determineSmartTargetGroups(
-          originalName,
+        let targetGroupNames = determineSmartTargetGroups(
+          simplifiedName,
           detectedProvince,
           { groupingMode, provinceNameFormat, allowMultiGroup },
           existingGroupNames
         );
 
-        // 4. Integrate AI Suggestions if available
         const aiInfo = aiMap.get(c.id);
-        let aiEnhanced = false;
-        let aiReason = "";
-        let suggestedLogo = "";
-        let suggestedAliases: string[] = [];
-        let suggestedEpgId = "";
-
-        if (aiInfo) {
-          aiEnhanced = true;
-          aiReason = aiInfo.reason || "";
-          suggestedLogo = aiInfo.suggestedLogo || "";
-          suggestedAliases = aiInfo.suggestedAliases || [];
-          suggestedEpgId = aiInfo.suggestedEpgId || "";
-
-          // If AI suggested a standard name and rule didn't change it much, adopt AI standard name
-          if (aiInfo.standardName && aiInfo.standardName !== originalName) {
-            newName = aiInfo.standardName;
-          }
-
-          // If groupingMode is smart, merge AI suggested groups
-          if (groupingMode === "smart" && Array.isArray(aiInfo.suggestedGroups) && aiInfo.suggestedGroups.length > 0) {
-            if (allowMultiGroup) {
-              targetGroupNames = Array.from(new Set([...targetGroupNames, ...aiInfo.suggestedGroups]));
-            } else {
-              targetGroupNames = [aiInfo.suggestedGroups[0]];
-            }
-          }
+        const aiMatchesName = !!aiInfo && channelIdentityKey(aiInfo.standardName) === channelIdentityKey(originalName);
+        const localGroups = targetGroupNames.filter(group => group !== "其它频道");
+        const aiGroups = aiMatchesName && localGroups.length === 0
+          ? aiInfo.suggestedCategoryList.filter(group => group && group !== "其它频道")
+          : [];
+        const suggestedGroups = builtin?.categoryList || aiGroups;
+        if (groupingMode === "smart" && suggestedGroups.length > 0) {
+          const combinedGroups = Array.from(new Set([...suggestedGroups, ...localGroups]));
+          targetGroupNames = allowMultiGroup ? combinedGroups : combinedGroups.slice(0, 1);
         }
 
-        // 4.1 If suggestedLogo is not populated yet, check builtin and deduction knowledge base
-        if (!suggestedLogo) {
-          const builtin = matchBuiltinChannel(newName) || matchBuiltinChannel(originalName);
-          if (builtin && builtin.logo) {
-            suggestedLogo = builtin.logo;
-          } else {
-            const deduced = deduceChannelRule(newName);
-            if (deduced && deduced.logo && !deduced.logo.includes("undefined")) {
-              suggestedLogo = deduced.logo;
-            }
-          }
-        }
+        // Only the exact local match can supply identity-dependent metadata.
+        const suggestedLogo = builtin?.logo ? resolveChannelLogo(builtin.logo) : "";
+        const suggestedAliases = builtin?.alias || [];
+        const suggestedEpgId = builtin?.epgId || "";
+        const aiEnhanced = groupingMode === "smart" && !builtin && aiGroups.length > 0;
+        const aiReason = aiEnhanced ? aiInfo?.reason || "" : "";
 
         if (groupingMode === "keep_existing") {
           const hasCustomGroup = originalGroupNames.some((gn) => gn !== "其它频道" && gn !== "未分类");
@@ -1609,8 +1574,8 @@ app.get("/api/channels", async (req, res) => {
             if ((!updatedIsp || updatedIsp === "BGP" || updatedIsp === "未知") && detectedIsp) {
               updatedIsp = detectedIsp;
             }
-            if ((!updatedProvince || updatedProvince === "全国" || updatedProvince === "未知") && detectedProvince) {
-              updatedProvince = detectedProvince;
+            if ((!updatedProvince || updatedProvince === "全国" || updatedProvince === "未知") && geo.detectedProvince) {
+              updatedProvince = geo.detectedProvince;
             }
           }
 
@@ -1634,7 +1599,11 @@ app.get("/api/channels", async (req, res) => {
         const nameChanged = originalName !== newName;
         const groupsChanged = JSON.stringify([...originalGroupNames].sort()) !== JSON.stringify([...targetGroupNames].sort());
 
-        if (nameChanged || groupsChanged || sourcesUpdatedCount > 0 || aiEnhanced) {
+        const metadataChanged =
+          !!suggestedLogo && (!c.logo || c.logo.includes("placeholder") || c.logo.includes("default")) ||
+          suggestedAliases.some(alias => !(c.alias || []).includes(alias)) ||
+          !!suggestedEpgId && suggestedEpgId !== c.epgId && (!c.epgId || c.epgId.startsWith("epg_"));
+        if (nameChanged || groupsChanged || sourcesUpdatedCount > 0 || metadataChanged || aiEnhanced) {
           changes.push({
             channelId: c.id,
             originalName,
@@ -1722,21 +1691,24 @@ app.get("/api/channels", async (req, res) => {
       channels.forEach((c) => {
         const change = changeMap.get(c.id);
         if (change) {
-          if (change.newName) {
-            c.name = change.newName;
-            try {
-              db.prepare("UPDATE carousel_channels SET name = ? WHERE channelId = ?").run(change.newName, c.id);
-            } catch (e) {}
-          }
-          if (change.suggestedLogo && (!c.logo || c.logo.includes("placeholder") || c.logo.includes("default"))) {
-            c.logo = change.suggestedLogo;
-          }
-          if (Array.isArray(change.suggestedAliases) && change.suggestedAliases.length > 0) {
-            const currentAliases = Array.isArray(c.alias) ? c.alias : [];
-            c.alias = Array.from(new Set([...currentAliases, ...change.suggestedAliases]));
-          }
-          if (change.suggestedEpgId && (!c.epgId || c.epgId.startsWith("epg_"))) {
-            c.epgId = change.suggestedEpgId;
+          if (change.originalName === c.name) {
+            const { newName, builtin } = getSmartOrganizeNaming(c.name, options || {});
+            if (newName !== c.name && newName === change.newName) {
+              c.name = newName;
+              try {
+                db.prepare("UPDATE carousel_channels SET name = ? WHERE channelId = ?").run(newName, c.id);
+              } catch (e) {}
+            }
+            if (builtin?.logo && change.suggestedLogo && (!c.logo || c.logo.includes("placeholder") || c.logo.includes("default"))) {
+              c.logo = resolveChannelLogo(builtin.logo);
+            }
+            if (builtin?.alias.length && change.suggestedAliases?.length) {
+              const currentAliases = Array.isArray(c.alias) ? c.alias : [];
+              c.alias = Array.from(new Set([...currentAliases, ...builtin.alias]));
+            }
+            if (builtin?.epgId && change.suggestedEpgId === builtin.epgId && (!c.epgId || c.epgId.startsWith("epg_"))) {
+              c.epgId = builtin.epgId;
+            }
           }
           if (Array.isArray(change.targetGroupNames)) {
             const targetIds = change.targetGroupNames
