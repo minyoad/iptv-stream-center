@@ -1550,10 +1550,13 @@ app.get("/api/channels", async (req, res) => {
           targetGroupNames = allowMultiGroup ? combinedGroups : combinedGroups.slice(0, 1);
         }
 
-        // Only the exact local match can supply identity-dependent metadata.
-        const suggestedLogo = builtin?.logo ? resolveChannelLogo(builtin.logo) : "";
-        const suggestedAliases = builtin?.alias || [];
-        const suggestedEpgId = builtin?.epgId || "";
+        // Include only metadata that would change when the preview is applied.
+        const matchedLogo = builtin?.logo ? resolveChannelLogo(builtin.logo) : "";
+        const suggestedLogo = matchedLogo && matchedLogo !== c.logo &&
+          (!c.logo || c.logo.includes("placeholder") || c.logo.includes("default")) ? matchedLogo : "";
+        const suggestedAliases = (builtin?.alias || []).filter(alias => !(c.alias || []).includes(alias));
+        const suggestedEpgId = builtin?.epgId && builtin.epgId !== c.epgId &&
+          (!c.epgId || c.epgId.startsWith("epg_")) ? builtin.epgId : "";
         const aiEnhanced = groupingMode === "smart" && !builtin && aiGroups.length > 0;
         const aiReason = aiEnhanced ? aiInfo?.reason || "" : "";
 
@@ -1565,8 +1568,7 @@ app.get("/api/channels", async (req, res) => {
         }
 
         // Check source updates
-        let sourcesUpdatedCount = 0;
-        const proposedSources = (c.sources || []).map((s) => {
+        const proposedSources = (c.sources || []).flatMap((s, index) => {
           let updatedIsp = s.isp;
           let updatedProvince = s.province;
 
@@ -1579,31 +1581,23 @@ app.get("/api/channels", async (req, res) => {
             }
           }
 
-          if (updatedIsp !== s.isp || updatedProvince !== s.province) {
-            sourcesUpdatedCount++;
-          }
-
-          return {
+          if (updatedIsp === s.isp && updatedProvince === s.province) return [];
+          return [{
             id: s.id,
-            url: s.url,
-            originalIsp: s.isp || "BGP",
-            newIsp: updatedIsp || "BGP",
-            originalProvince: s.province || "全国",
-            newProvince: updatedProvince || "全国"
-          };
+            index: index + 1,
+            originalIsp: s.isp,
+            newIsp: updatedIsp,
+            originalProvince: s.province,
+            newProvince: updatedProvince
+          }];
         });
-
-        // Record needed group names
-        targetGroupNames.forEach((gn) => neededGroupNames.add(gn));
+        const sourcesUpdatedCount = proposedSources.length;
 
         const nameChanged = originalName !== newName;
         const groupsChanged = JSON.stringify([...originalGroupNames].sort()) !== JSON.stringify([...targetGroupNames].sort());
 
-        const metadataChanged =
-          !!suggestedLogo && (!c.logo || c.logo.includes("placeholder") || c.logo.includes("default")) ||
-          suggestedAliases.some(alias => !(c.alias || []).includes(alias)) ||
-          !!suggestedEpgId && suggestedEpgId !== c.epgId && (!c.epgId || c.epgId.startsWith("epg_"));
-        if (nameChanged || groupsChanged || sourcesUpdatedCount > 0 || metadataChanged || aiEnhanced) {
+        if (groupsChanged) targetGroupNames.forEach(gn => neededGroupNames.add(gn));
+        if (nameChanged || groupsChanged || sourcesUpdatedCount > 0 || suggestedLogo || suggestedAliases.length || suggestedEpgId) {
           changes.push({
             channelId: c.id,
             originalName,
@@ -1618,6 +1612,8 @@ app.get("/api/channels", async (req, res) => {
             groupsChanged,
             aiEnhanced,
             aiReason,
+            originalLogo: suggestedLogo ? c.logo : "",
+            originalEpgId: suggestedEpgId ? c.epgId : "",
             suggestedLogo,
             suggestedAliases,
             suggestedEpgId
@@ -1724,8 +1720,8 @@ app.get("/api/channels", async (req, res) => {
             c.sources.forEach((s) => {
               const ps = srcMap.get(s.id);
               if (ps) {
-                s.isp = ps.newIsp;
-                s.province = ps.newProvince;
+                if (ps.newIsp !== ps.originalIsp && s.isp === ps.originalIsp) s.isp = ps.newIsp;
+                if (ps.newProvince !== ps.originalProvince && s.province === ps.originalProvince) s.province = ps.newProvince;
               }
             });
           }

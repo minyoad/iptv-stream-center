@@ -1097,9 +1097,10 @@ export default function App() {
   }, [activeTab, isAuthenticated]);
 
   // Load Channels, Groups & Configurations
-  const fetchData = async () => {
+  const fetchData = async (reportFailure = false) => {
     try {
       const res = await fetch(`/api/all-data?_t=${Date.now()}`);
+      if (!res.ok && reportFailure) throw new Error("Unable to fetch channel data");
       if (res.ok) {
         const data = await res.json();
         setChannels(data.channels || []);
@@ -1129,6 +1130,7 @@ export default function App() {
         }
       }
     } catch (err) {
+      if (reportFailure) throw err;
       showFeedback("error", "连接服务器读取数据失败");
     } finally {
       setLoading(false);
@@ -10207,7 +10209,7 @@ export default function App() {
         isOpen={isSmartOrganizeOpen}
         onClose={() => setIsSmartOrganizeOpen(false)}
         onSuccess={async () => {
-          await fetchData();
+          await fetchData(true);
         }}
         showFeedback={showFeedback}
       />

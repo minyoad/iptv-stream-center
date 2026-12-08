@@ -23,6 +23,60 @@ import {
 
 import { safeJson } from "../utils/api";
 
+type ChangeKind = "name" | "group" | "source" | "metadata";
+
+const CHANGE_LABELS: Record<ChangeKind, string> = {
+  name: "名称",
+  group: "分组",
+  source: "源属性",
+  metadata: "频道资料"
+};
+
+interface OrganizeChange {
+  channelId: string;
+  originalName: string;
+  newName: string;
+  originalGroupNames: string[];
+  targetGroupNames: string[];
+  nameChanged: boolean;
+  groupsChanged: boolean;
+  sourcesUpdatedCount: number;
+  proposedSources: {
+    id: string;
+    index: number;
+    originalIsp?: string;
+    newIsp?: string;
+    originalProvince?: string;
+    newProvince?: string;
+  }[];
+  originalLogo?: string;
+  originalEpgId?: string;
+  suggestedLogo: string;
+  suggestedAliases: string[];
+  suggestedEpgId: string;
+  aiEnhanced: boolean;
+  aiReason: string;
+}
+
+function getChangeKinds(item: OrganizeChange): ChangeKind[] {
+  const kinds: ChangeKind[] = [];
+  if (item.nameChanged) kinds.push("name");
+  if (item.groupsChanged) kinds.push("group");
+  if (item.sourcesUpdatedCount > 0) kinds.push("source");
+  if (item.suggestedLogo || item.suggestedAliases.length || item.suggestedEpgId) kinds.push("metadata");
+  return kinds;
+}
+
+function ValueChange({ before, after }: { before?: string; after?: string }) {
+  return (
+    <span className="inline-flex max-w-full flex-wrap items-center gap-x-2 gap-y-1 break-all">
+      <span className="text-slate-500">{before || "未设置"}</span>
+      <ArrowRight aria-hidden="true" className="size-3 shrink-0 text-indigo-500" />
+      <span className="font-semibold text-indigo-800">{after || "未设置"}</span>
+    </span>
+  );
+}
+
 interface SmartOrganizeModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -44,7 +98,6 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
 
   // Config options
   const [organizeEngine, setOrganizeEngine] = useState<"fast" | "ai">("fast");
-  const [useAi, setUseAi] = useState(false);
   const [groupingMode, setGroupingMode] = useState<"smart" | "province_only" | "keep_existing">("smart");
   const [provinceNameFormat, setProvinceNameFormat] = useState<"raw" | "suffix_local" | "suffix_province" | "suffix_channel">("raw");
   const [allowMultiGroup, setAllowMultiGroup] = useState(true);
@@ -56,7 +109,7 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
   const [onlyLocalChannels, setOnlyLocalChannels] = useState(false);
 
   // AI Provider info
-  const [aiProviderName, setAiProviderName] = useState<string>("硅基流动 (Qwen2.5-7B)");
+  const [aiProviderName, setAiProviderName] = useState<string>("正在读取");
 
   // Preview data
   const [previewData, setPreviewData] = useState<{
@@ -71,12 +124,13 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
       elapsedMs?: number;
       engine?: "fast_local" | "ai_hybrid";
     };
-    changes: any[];
+    changes: OrganizeChange[];
   } | null>(null);
 
   // Selection & Filter state in preview
-  const [selectedChannelIds, setSelectedChannelIds] = useState<string[]>([]);
-  const [previewFilter, setPreviewFilter] = useState<"all" | "name" | "group" | "source" | "ai">("all");
+  const [selectedChannelIds, setSelectedChannelIds] = useState<Set<string>>(() => new Set());
+  const [applyKinds, setApplyKinds] = useState<ChangeKind[]>(["name", "group", "source", "metadata"]);
+  const [previewFilter, setPreviewFilter] = useState<"all" | ChangeKind | "ai">("all");
   const [previewSearch, setPreviewSearch] = useState("");
 
   useEffect(() => {
@@ -99,8 +153,12 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
         else if (p === "gemini") setAiProviderName("Gemini 3.7 Flash");
         else if (p === "custom") setAiProviderName("自定义/本地 (" + (data.config.model || "Ollama") + ")");
         else setAiProviderName("内置智能规则与台标库");
+      } else {
+        setAiProviderName("暂不可用");
       }
-    } catch (e) {}
+    } catch {
+      setAiProviderName("暂不可用");
+    }
   };
 
   if (!isOpen) return null;
@@ -137,9 +195,10 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
       const data = await safeJson(res);
       if (res.ok && data.success) {
         setPreviewData(data);
-        // Default select all changes
-        const allIds = data.changes.map((c: any) => c.channelId);
-        setSelectedChannelIds(allIds);
+        setSelectedChannelIds(new Set());
+        setApplyKinds(["name", "group", "source", "metadata"]);
+        setPreviewSearch("");
+        setPreviewFilter("all");
         setStep("preview");
       } else {
         showFeedback("error", data.error || "获取对比预览失败");
@@ -152,22 +211,32 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
   };
 
   const handleApplyChanges = async () => {
-    if (!previewData || selectedChannelIds.length === 0) {
+    if (applying || selectedChanges.length === 0) {
       showFeedback("info", "请至少勾选一个要整理的频道项目");
       return;
     }
 
     setApplying(true);
     try {
-      const selectedChanges = previewData.changes.filter((c) =>
-        selectedChannelIds.includes(c.channelId)
-      );
-
       const res = await fetch("/api/channels/smart-organize/apply", {
         method: "POST",
         headers: getAuthHeaders(),
         body: JSON.stringify({
-          selectedChanges,
+          selectedChanges: selectedChanges.map(item => {
+            const kinds = getChangeKinds(item).filter(kind => applyKinds.includes(kind));
+            return {
+              channelId: item.channelId,
+              originalName: item.originalName,
+              ...(kinds.includes("name") && { newName: item.newName }),
+              ...(kinds.includes("group") && { targetGroupNames: item.targetGroupNames }),
+              ...(kinds.includes("source") && { proposedSources: item.proposedSources }),
+              ...(kinds.includes("metadata") && {
+                suggestedLogo: item.suggestedLogo,
+                suggestedAliases: item.suggestedAliases,
+                suggestedEpgId: item.suggestedEpgId
+              })
+            };
+          }),
           options: {
             organizeEngine,
             useAi: organizeEngine === "ai",
@@ -186,14 +255,21 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
 
       const data = await safeJson(res);
       if (res.ok && data.success) {
-        showFeedback("success", data.message || "智能整理成功！");
-        await onSuccess();
+        setStep("config");
+        setPreviewData(null);
+        setSelectedChannelIds(new Set());
         onClose();
+        try {
+          await onSuccess();
+          showFeedback("success", data.message || "智能整理成功！");
+        } catch {
+          showFeedback("info", "变更已保存，频道列表刷新失败。");
+        }
       } else {
         showFeedback("error", data.error || "应用智能整理失败");
       }
     } catch (err) {
-      showFeedback("error", "网络故障，未成功应用变更");
+      showFeedback("error", "未能确认应用结果，请刷新频道列表后再试");
     } finally {
       setApplying(false);
     }
@@ -211,13 +287,19 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
       if (!matchName && !matchGroup && !matchGeo) return false;
     }
 
-    if (previewFilter === "name") return item.nameChanged;
-    if (previewFilter === "group") return item.groupsChanged;
-    if (previewFilter === "source") return item.sourcesUpdatedCount > 0;
-    if (previewFilter === "ai") return Boolean(item.aiEnhanced);
-
-    return true;
+    if (previewFilter === "ai") return item.aiEnhanced;
+    return previewFilter === "all" || getChangeKinds(item).includes(previewFilter);
   });
+
+  const visibleIds = new Set(filteredChanges.map(item => item.channelId));
+  const hiddenSelectedCount = [...selectedChannelIds].filter(id => !visibleIds.has(id)).length;
+  const selectedChanges = (previewData?.changes || []).filter(item =>
+    selectedChannelIds.has(item.channelId) && getChangeKinds(item).some(kind => applyKinds.includes(kind))
+  );
+  const plannedGroupNames = applyKinds.includes("group")
+    ? (previewData?.summary.newGroupsToCreate || []).filter(name =>
+        selectedChanges.some(item => item.groupsChanged && item.targetGroupNames.includes(name)))
+    : [];
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in font-sans">
@@ -247,6 +329,8 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
 
           <button
             onClick={onClose}
+            disabled={applying}
+            aria-label="关闭智能整理"
             className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-white/10 transition cursor-pointer"
           >
             <X className="w-5 h-5" />
@@ -281,7 +365,6 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
                   <label
                     onClick={() => {
                       setOrganizeEngine("fast");
-                      setUseAi(false);
                     }}
                     className={`p-4 rounded-xl border cursor-pointer transition flex flex-col justify-between ${
                       organizeEngine === "fast"
@@ -293,12 +376,12 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
                       <div className="flex items-center justify-between">
                         <span className="text-xs font-bold flex items-center gap-1.5">
                           <Zap className="w-4 h-4 text-amber-500" />
-                          极速规则引擎 (毫秒级响应 · 推荐)
+                          本地规则
                         </span>
                         {organizeEngine === "fast" && <Check className="w-4 h-4 text-amber-600" />}
                       </div>
                       <p className="text-[11px] text-slate-600 leading-relaxed">
-                        ⚡ <span className="font-semibold text-amber-900">0 秒等待</span>。内置 600+ 权威电视频道知识库、全省地市提取算法，1000+ 频道仅需 0.03 秒极速生成对比，不耗 AI Token。
+                        使用内置频道库和地区规则生成预览。
                       </p>
                     </div>
                   </label>
@@ -307,7 +390,6 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
                   <label
                     onClick={() => {
                       setOrganizeEngine("ai");
-                      setUseAi(true);
                     }}
                     className={`p-4 rounded-xl border cursor-pointer transition flex flex-col justify-between ${
                       organizeEngine === "ai"
@@ -319,12 +401,12 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
                       <div className="flex items-center justify-between">
                         <span className="text-xs font-bold flex items-center gap-1.5">
                           <Bot className="w-4 h-4 text-indigo-600" />
-                          AI 深度混合加速模式
+                          AI 辅助
                         </span>
                         {organizeEngine === "ai" && <Check className="w-4 h-4 text-indigo-600" />}
                       </div>
                       <p className="text-[11px] text-slate-600 leading-relaxed font-normal">
-                        🤖 本地权威库打底 + 4 线程并发调用云端大模型 (<span className="font-bold text-indigo-700">{aiProviderName}</span>)，深度识别冷门生僻频道与自建源。
+                        本地规则优先，未能识别的候选可交给模型。当前配置为 <span className="font-bold text-indigo-700">{aiProviderName}</span>。
                       </p>
                     </div>
                   </label>
@@ -593,8 +675,8 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
                       <RefreshCw className="w-4 h-4 animate-spin" />
                       <span>
                         {organizeEngine === "fast"
-                          ? "正在以毫秒级极速规则引擎分析全库频道..."
-                          : "正在调用 AI 与多并发引擎分析全库频道..."}
+                          ? "正在按本地规则生成预览…"
+                          : "正在生成 AI 辅助预览…"}
                       </span>
                     </>
                   ) : (
@@ -605,9 +687,7 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
                         <Sparkles className="w-4 h-4 text-amber-300" />
                       )}
                       <span>
-                        {organizeEngine === "fast"
-                          ? "⚡ 开始极速分析并生成变更对比预览"
-                          : "🤖 开始 AI 深度混合分析并生成对比预览"}
+                        生成预览
                       </span>
                       <ArrowRight className="w-4 h-4" />
                     </>
@@ -625,12 +705,12 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
                     {previewData.summary.engine === "fast_local" ? (
                       <span className="px-3 py-1 bg-amber-100 text-amber-900 border border-amber-300 rounded-full text-xs font-bold flex items-center gap-1.5 shadow-2xs">
                         <Zap className="w-3.5 h-3.5 text-amber-600" />
-                        极速本地引擎 · 耗时 {(previewData.summary.elapsedMs || 25)}ms
+                        极速本地引擎 · 耗时 {(previewData.summary.elapsedMs ?? 0)}ms
                       </span>
                     ) : (
                       <span className="px-3 py-1 bg-indigo-100 text-indigo-900 border border-indigo-300 rounded-full text-xs font-bold flex items-center gap-1.5 shadow-2xs">
                         <Bot className="w-3.5 h-3.5 text-indigo-600" />
-                        AI 混合并发加速 · 耗时 {((previewData.summary.elapsedMs || 800) / 1000).toFixed(2)}s
+                        AI 辅助 · 耗时 {((previewData.summary.elapsedMs ?? 0) / 1000).toFixed(2)}s
                       </span>
                     )}
                     <span className="text-xs text-slate-500 font-medium">
@@ -675,21 +755,21 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
                   <div className="bg-emerald-50/60 border border-emerald-100 p-3.5 rounded-2xl space-y-1">
                     <span className="text-[10px] text-emerald-600 font-bold uppercase tracking-wider block">自动新建分组</span>
                     <span className="text-lg font-black text-emerald-700 font-mono">
-                      {previewData.summary.newGroupsToCreate.length} <span className="text-xs text-emerald-500 font-normal">个</span>
+                      {plannedGroupNames.length} <span className="text-xs text-emerald-500 font-normal">个</span>
                     </span>
                   </div>
                 </div>
               )}
 
               {/* New Groups Pill Info */}
-              {previewData?.summary.newGroupsToCreate.length ? (
+              {plannedGroupNames.length > 0 ? (
                 <div className="bg-emerald-50/40 border border-emerald-200/80 p-3.5 rounded-2xl flex flex-wrap items-center gap-2 text-xs">
                   <span className="font-bold text-emerald-900 shrink-0 flex items-center gap-1">
                     <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
-                    即将自动创建以下新分组 ({previewData.summary.newGroupsToCreate.length} 个):
+                    选中项目将创建 {plannedGroupNames.length} 个新分组
                   </span>
                   <div className="flex flex-wrap gap-1.5">
-                    {previewData.summary.newGroupsToCreate.map((gName) => (
+                    {plannedGroupNames.map((gName) => (
                       <span key={gName} className="px-2 py-0.5 bg-emerald-100 border border-emerald-200 text-emerald-800 text-[10px] font-bold rounded-lg">
                         +{gName}
                       </span>
@@ -711,245 +791,148 @@ export const SmartOrganizeModal: React.FC<SmartOrganizeModalProps> = ({
                   />
                 </div>
 
-                <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl text-[11px] font-bold">
-                  <button
-                    onClick={() => setPreviewFilter("all")}
-                    className={`px-2.5 py-1 rounded-lg transition cursor-pointer ${
-                      previewFilter === "all" ? "bg-white text-indigo-700 shadow-2xs font-bold" : "text-slate-600 hover:text-slate-900"
-                    }`}
-                  >
-                    全部 ({previewData?.changes.length})
-                  </button>
-                  <button
-                    onClick={() => setPreviewFilter("name")}
-                    className={`px-2.5 py-1 rounded-lg transition cursor-pointer ${
-                      previewFilter === "name" ? "bg-white text-indigo-700 shadow-2xs font-bold" : "text-slate-600 hover:text-slate-900"
-                    }`}
-                  >
-                    名称变动 ({previewData?.summary.nameChangesCount})
-                  </button>
-                  <button
-                    onClick={() => setPreviewFilter("group")}
-                    className={`px-2.5 py-1 rounded-lg transition cursor-pointer ${
-                      previewFilter === "group" ? "bg-white text-indigo-700 shadow-2xs font-bold" : "text-slate-600 hover:text-slate-900"
-                    }`}
-                  >
-                    分组变动 ({previewData?.summary.groupChangesCount})
-                  </button>
-                  <button
-                    onClick={() => setPreviewFilter("ai")}
-                    className={`px-2.5 py-1 rounded-lg transition cursor-pointer flex items-center gap-1 ${
-                      previewFilter === "ai" ? "bg-white text-purple-700 shadow-2xs font-bold" : "text-slate-600 hover:text-slate-900"
-                    }`}
-                  >
-                    <Bot className="w-3 h-3" />
-                    AI 深度识别
-                  </button>
+                <div className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-100 p-1 text-xs">
+                  {(["all", "name", "group", "source", "metadata", "ai"] as const).map(filter => (
+                    <button
+                      key={filter}
+                      type="button"
+                      aria-pressed={previewFilter === filter}
+                      onClick={() => setPreviewFilter(filter)}
+                      className={`rounded-lg px-2.5 py-1.5 ${previewFilter === filter ? "bg-white font-semibold text-indigo-700 shadow-sm" : "text-slate-600"}`}
+                    >
+                      {filter === "all" ? "全部" : filter === "ai" ? "AI 分组" : CHANGE_LABELS[filter]}
+                    </button>
+                  ))}
                 </div>
               </div>
 
-              {/* Table of Changes */}
-              <div className="border border-slate-200 rounded-2xl overflow-hidden bg-white">
-                <div className="max-h-[380px] overflow-y-auto">
-                  <table className="w-full text-left border-collapse">
-                    <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold text-slate-600 sticky top-0 z-10">
-                      <tr>
-                        <th className="py-2.5 px-3.5 w-10 text-center">
-                          <input
-                            type="checkbox"
-                            checked={
-                              filteredChanges.length > 0 &&
-                              filteredChanges.every((c) => selectedChannelIds.includes(c.channelId))
-                            }
-                            onChange={(e) => {
-                              if (e.target.checked) {
-                                const newIds = Array.from(
-                                  new Set([...selectedChannelIds, ...filteredChanges.map((c) => c.channelId)])
-                                );
-                                setSelectedChannelIds(newIds);
-                              } else {
-                                const idsToDeselect = filteredChanges.map((c) => c.channelId);
-                                setSelectedChannelIds((prev) => prev.filter((id) => !idsToDeselect.includes(id)));
-                              }
-                            }}
-                            className="w-3.5 h-3.5 text-indigo-600 border-slate-300 rounded focus:ring-indigo-500 cursor-pointer"
-                          />
-                        </th>
-                        <th className="py-2.5 px-3">频道名称变更对比</th>
-                        <th className="py-2.5 px-3">分组变动对比</th>
-                        <th className="py-2.5 px-3">提取的省份 / 运营商 / AI理由</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 text-xs font-medium">
-                      {filteredChanges.length === 0 ? (
-                        <tr>
-                          <td colSpan={4} className="py-12 text-center text-slate-400">
-                            未搜索到匹配的智能整理项目
-                          </td>
-                        </tr>
-                      ) : (
-                        filteredChanges.map((item) => {
-                          const isChecked = selectedChannelIds.includes(item.channelId);
-                          return (
-                            <tr
-                              key={item.channelId}
-                              onClick={() => {
-                                if (isChecked) {
-                                  setSelectedChannelIds((prev) => prev.filter((id) => id !== item.channelId));
-                                } else {
-                                  setSelectedChannelIds((prev) => [...prev, item.channelId]);
-                                }
-                              }}
-                              className={`hover:bg-slate-50 transition cursor-pointer ${
-                                isChecked ? "bg-indigo-50/30" : ""
-                              }`}
-                            >
-                              <td className="py-3 px-3.5 text-center" onClick={(e) => e.stopPropagation()}>
-                                <input
-                                  type="checkbox"
-                                  checked={isChecked}
-                                  onChange={(e) => {
-                                    if (e.target.checked) {
-                                      setSelectedChannelIds((prev) => [...prev, item.channelId]);
-                                    } else {
-                                      setSelectedChannelIds((prev) => prev.filter((id) => id !== item.channelId));
-                                    }
-                                  }}
-                                  className="w-3.5 h-3.5 text-indigo-600 border-slate-300 rounded focus:ring-indigo-500 cursor-pointer"
-                                />
-                              </td>
-
-                              <td className="py-3 px-3">
-                                <div className="space-y-1">
-                                  <div className="flex items-center gap-2">
-                                    <span className="text-slate-500 font-mono line-through decoration-slate-300">
-                                      {item.originalName}
-                                    </span>
-                                    {item.nameChanged ? (
-                                      <>
-                                        <ArrowRight className="w-3 h-3 text-purple-500 shrink-0" />
-                                        <span className="font-bold text-slate-900 bg-purple-50 px-2 py-0.5 rounded border border-purple-200/80">
-                                          {item.newName}
-                                        </span>
-                                      </>
-                                    ) : (
-                                      <span className="text-[10px] text-slate-400 font-normal ml-1">(保持原名)</span>
-                                    )}
-                                  </div>
-                                  {item.suggestedLogo && (
-                                    <div className="flex items-center gap-1.5 text-[10px] text-indigo-700 bg-indigo-50/80 px-2 py-0.5 rounded-lg border border-indigo-100/90 w-fit mt-0.5">
-                                      <img
-                                        src={item.suggestedLogo}
-                                        alt="台标"
-                                        className="w-4 h-4 object-contain shrink-0"
-                                        onError={(e) => { (e.target as HTMLElement).style.display = "none"; }}
-                                      />
-                                      <span className="font-medium">已匹配高清透明台标</span>
-                                    </div>
-                                  )}
-                                </div>
-                              </td>
-
-                              <td className="py-3 px-3">
-                                <div className="flex items-center gap-2">
-                                  <span className="text-slate-500 text-[11px]">
-                                    {item.originalGroupNames.join(", ")}
-                                  </span>
-                                  {item.groupsChanged ? (
-                                    <>
-                                      <ArrowRight className="w-3 h-3 text-indigo-500 shrink-0" />
-                                      <span className="font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-200/80">
-                                        {item.targetGroupNames.join(", ")}
-                                      </span>
-                                    </>
-                                  ) : (
-                                    <span className="text-[10px] text-slate-400 font-normal ml-1">(分组不变)</span>
-                                  )}
-                                </div>
-                              </td>
-
-                              <td className="py-3 px-3">
-                                <div className="flex flex-col gap-1">
-                                  <div className="flex items-center gap-1.5 flex-wrap">
-                                    {item.aiEnhanced && (
-                                      <span className="px-1.5 py-0.5 rounded bg-purple-100 border border-purple-200 text-purple-800 text-[9px] font-bold flex items-center gap-1">
-                                        <Bot className="w-2.5 h-2.5" />
-                                        AI 推导
-                                      </span>
-                                    )}
-                                    {item.detectedProvince && item.detectedProvince !== "全国" ? (
-                                      <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-bold">
-                                        省: {item.detectedProvince}
-                                      </span>
-                                    ) : null}
-                                    {item.detectedIsp && item.detectedIsp !== "BGP" ? (
-                                      <span className="px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-800 text-[10px] font-bold">
-                                        网: {item.detectedIsp}
-                                      </span>
-                                    ) : null}
-                                  </div>
-                                  {item.aiReason && (
-                                    <span className="text-[10px] text-slate-500 leading-tight">
-                                      {item.aiReason}
-                                    </span>
-                                  )}
-                                </div>
-                              </td>
-                            </tr>
-                          );
-                        })
-                      )}
-                    </tbody>
-                  </table>
-                </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="text-slate-600">当前显示 {filteredChanges.length} 个频道</span>
+                <button
+                  type="button"
+                  disabled={applying || !filteredChanges.some(item => !selectedChannelIds.has(item.channelId))}
+                  onClick={() => setSelectedChannelIds(previous => new Set([...previous, ...visibleIds]))}
+                  className="rounded-lg border border-slate-200 px-2.5 py-1.5 font-medium disabled:opacity-40"
+                >
+                  全选当前结果
+                </button>
+                <button
+                  type="button"
+                  disabled={applying || selectedChannelIds.size === 0}
+                  onClick={() => setSelectedChannelIds(new Set())}
+                  className="rounded-lg border border-slate-200 px-2.5 py-1.5 font-medium disabled:opacity-40"
+                >
+                  清空全部选择
+                </button>
               </div>
 
-              {/* Action Buttons in Preview */}
-              <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
-                <div className="flex items-center gap-3 w-full sm:w-auto">
-                  <button
-                    type="button"
-                    onClick={() => setStep("config")}
-                    className="py-2.5 px-4 border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-xl font-bold text-xs cursor-pointer transition flex items-center gap-1"
-                  >
-                    ← 返回重新配置
-                  </button>
-                  <span className="text-xs text-slate-500 font-semibold">
-                    已勾选 <span className="text-indigo-600 font-bold font-mono">{selectedChannelIds.length}</span> 个频道
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-2.5 w-full sm:w-auto">
-                  <button
-                    type="button"
-                    onClick={onClose}
-                    className="py-2.5 px-4 border border-slate-200 hover:bg-slate-50 text-slate-600 rounded-xl font-bold text-xs cursor-pointer transition"
-                  >
-                    放弃取消
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleApplyChanges}
-                    disabled={applying || selectedChannelIds.length === 0}
-                    className="py-2.5 px-6 bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 text-white rounded-xl font-bold text-xs shadow-md flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-50"
-                  >
-                    {applying ? (
-                      <>
-                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                        <span>正在应用整理变更...</span>
-                      </>
-                    ) : (
-                      <>
-                        <CheckCircle2 className="w-4 h-4" />
-                        <span>确认应用选中的 {selectedChannelIds.length} 项整理</span>
-                      </>
-                    )}
-                  </button>
-                </div>
+              <div className="divide-y divide-slate-100 rounded-2xl border border-slate-200 bg-white">
+                {filteredChanges.length === 0 ? (
+                  <p className="px-4 py-8 text-center text-sm text-slate-500">
+                    {previewData?.changes.length ? "没有符合当前筛选的变更。" : "当前范围内没有可应用的变更。"}
+                  </p>
+                ) : filteredChanges.map(item => (
+                  <div key={item.channelId} className={`p-3 sm:p-4 ${selectedChannelIds.has(item.channelId) ? "bg-indigo-50/40" : ""}`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="flex min-w-0 items-center gap-2 text-sm font-medium text-slate-900">
+                        <input
+                          type="checkbox"
+                          disabled={applying}
+                          checked={selectedChannelIds.has(item.channelId)}
+                          onChange={event => {
+                            const checked = event.target.checked;
+                            setSelectedChannelIds(previous => {
+                              const next = new Set(previous);
+                              if (checked) next.add(item.channelId);
+                              else next.delete(item.channelId);
+                              return next;
+                            });
+                          }}
+                          className="size-4 shrink-0 accent-indigo-600"
+                        />
+                        <span className="break-all">{item.originalName}</span>
+                      </label>
+                      <div className="flex flex-wrap gap-1.5 text-xs text-indigo-800">
+                        {item.nameChanged && <span className="rounded-md bg-indigo-50 px-2 py-0.5">改名</span>}
+                        {item.groupsChanged && <span className="rounded-md bg-indigo-50 px-2 py-0.5">调整分组</span>}
+                        {item.sourcesUpdatedCount > 0 && <span className="rounded-md bg-indigo-50 px-2 py-0.5">修改 {item.sourcesUpdatedCount} 条源</span>}
+                        {item.suggestedLogo && <span className="rounded-md bg-indigo-50 px-2 py-0.5">更新台标</span>}
+                        {item.suggestedAliases.length > 0 && <span className="rounded-md bg-indigo-50 px-2 py-0.5">补充别名</span>}
+                        {item.suggestedEpgId && <span className="rounded-md bg-indigo-50 px-2 py-0.5">更新 EPG</span>}
+                      </div>
+                    </div>
+                    <details className="mt-2 pl-6 text-xs text-slate-700">
+                      <summary className="w-fit cursor-pointer font-medium text-indigo-700">查看变更</summary>
+                      <dl className="mt-2 space-y-2">
+                        {item.nameChanged && <div><dt className="font-semibold">名称</dt><dd><ValueChange before={item.originalName} after={item.newName} /></dd></div>}
+                        {item.groupsChanged && <div><dt className="font-semibold">分组</dt><dd><ValueChange before={item.originalGroupNames.join("、")} after={item.targetGroupNames.join("、")} /></dd></div>}
+                        {item.proposedSources.map(source => (
+                          <div key={source.id}>
+                            <dt className="font-semibold">第 {source.index} 条直播源</dt>
+                            {source.originalIsp !== source.newIsp && <dd>运营商 <ValueChange before={source.originalIsp} after={source.newIsp} /></dd>}
+                            {source.originalProvince !== source.newProvince && <dd>省份 <ValueChange before={source.originalProvince} after={source.newProvince} /></dd>}
+                          </div>
+                        ))}
+                        {item.suggestedLogo && (
+                          <div>
+                            <dt className="font-semibold">台标</dt>
+                            <dd className="flex items-center gap-2">
+                              {item.originalLogo ? <img src={item.originalLogo} alt="原台标" loading="lazy" className="size-8 object-contain" /> : <span>未设置</span>}
+                              <ArrowRight aria-hidden="true" className="size-3 text-indigo-500" />
+                              <img src={item.suggestedLogo} alt="新台标" loading="lazy" className="size-8 object-contain" />
+                            </dd>
+                          </div>
+                        )}
+                        {item.suggestedAliases.length > 0 && <div><dt className="font-semibold">新增别名</dt><dd className="break-all">{item.suggestedAliases.join("、")}</dd></div>}
+                        {item.suggestedEpgId && <div><dt className="font-semibold">EPG</dt><dd><ValueChange before={item.originalEpgId} after={item.suggestedEpgId} /></dd></div>}
+                        {item.aiReason && <div><dt className="font-semibold">分组依据</dt><dd>{item.aiReason}</dd></div>}
+                      </dl>
+                    </details>
+                  </div>
+                ))}
               </div>
             </div>
           )}
         </div>
+
+        {step === "preview" && (
+          <div className="shrink-0 space-y-2 border-t border-slate-200 bg-white px-4 py-3 sm:px-6">
+            <fieldset disabled={applying} className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-700">
+              <legend className="mb-1 font-semibold">要应用的变更类型</legend>
+              {(Object.keys(CHANGE_LABELS) as ChangeKind[]).map(kind => (
+                <label key={kind} className="inline-flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    className="size-4 accent-indigo-600"
+                    checked={applyKinds.includes(kind)}
+                    onChange={event => {
+                      const checked = event.target.checked;
+                      setApplyKinds(previous => checked ? [...previous, kind] : previous.filter(value => value !== kind));
+                    }}
+                  />
+                  {CHANGE_LABELS[kind]}
+                </label>
+              ))}
+            </fieldset>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p aria-live="polite" className="text-xs text-slate-700">
+                已选 {selectedChannelIds.size} 个频道{hiddenSelectedCount > 0 && `，其中 ${hiddenSelectedCount} 个不在当前筛选中`}
+                {selectedChannelIds.size !== selectedChanges.length && `。当前变更类型适用 ${selectedChanges.length} 个`}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button type="button" disabled={applying} onClick={() => setStep("config")} className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold disabled:opacity-40">返回配置</button>
+                <button
+                  type="button"
+                  onClick={handleApplyChanges}
+                  disabled={applying || !selectedChanges.length}
+                  className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-40"
+                >
+                  {applying ? "正在应用…" : `应用 ${selectedChanges.length} 个频道的变更`}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
