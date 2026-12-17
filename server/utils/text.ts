@@ -58,16 +58,26 @@ export function normalizeChannelName(name: string): string {
   if (clean.includes("4k") || clean.includes("8k")) {
     clean = clean.replace("超高清", "");
   }
-  
-  // Special handling for CCTV 4K, 8K, and 超高清 to distinguish them from standard CCTV channels
-  if (/^cctv/i.test(clean)) {
-    if (clean.includes("4k")) {
-      res = "cctv4k";
-    } else if (clean.includes("8k")) {
-      res = "cctv8k";
-    } else if (clean.includes("超高清")) {
-      res = "cctv超高清";
+
+  // When a 4K/8K tag is present, strip it and re-classify from whatever remains.
+  // If a numbered CCTV channel survives (cctv16, cctv4, cctv5+, ...), classify as that
+  // channel. Fall back to the dedicated cctv4k/cctv8k channel only when nothing but
+  // "cctv" remains — i.e. 4K/8K is the channel identity itself ("CCTV-4K", "CCTV8K").
+  if (/^cctv/i.test(clean) && /(?:4k|8k)/i.test(clean)) {
+    const is8k = /8k/i.test(clean);
+    const base = clean
+      .replace(/[-_]?(?:4k|8k)(?:\d+(?:fps|p|i))?/gi, "")
+      .replace(/[-_]+$/, "");
+    if (/^cctv[-_]?\d/.test(base)) {
+      clean = base;
+    } else {
+      res = is8k ? "cctv8k" : "cctv4k";
     }
+  }
+
+  // Dedicated 超高清 channel written without an explicit 4k/8k tag.
+  if (!res && /^cctv[-_]?超高清/.test(clean)) {
+    res = "cctv超高清";
   }
 
   if (!res) {
@@ -135,11 +145,22 @@ export function generateDefaultEpgId(name: string): string {
   // 3. Remove spaces, hyphens, dots, underscores, braces, brackets, and common symbol noise
   clean = clean.replace(/[-_.\s※\(\)\[\]{\\}/]+/g, "");
 
-  // Special handling for CCTV 4K, 8K, and 超高清
+  // Strip any 4K/8K tag and re-classify from what remains (same rule as normalizeChannelName):
+  // a surviving numbered channel wins; only bare "cctv" means 4K/8K is the channel identity.
+  if (/^cctv/i.test(clean) && /(?:4k|8k)/i.test(clean)) {
+    const is8k = /8k/i.test(clean);
+    const base = clean.replace(/(?:4k|8k)(?:\d+(?:fps|p|i))?/gi, "");
+    if (/^cctv\d/.test(base)) {
+      clean = base;
+    } else {
+      return is8k ? "cctv8k" : "cctv4k";
+    }
+  }
+
   if (/^cctv/i.test(clean)) {
-    if (clean.includes("4k")) return "cctv4k";
-    if (clean.includes("8k")) return "cctv8k";
-    if (clean.includes("超高清")) return "cctv_chaogaoqing";
+    if (/^cctv4k/.test(clean)) return "cctv4k";
+    if (/^cctv8k/.test(clean)) return "cctv8k";
+    if (/^cctv超高清/.test(clean)) return "cctv_chaogaoqing";
   }
 
   // 4. Custom matching for CCTV channels (CCTV-1, CCTV5+, CCTV-6电影, etc.)
